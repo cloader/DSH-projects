@@ -303,6 +303,8 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
         runtime: runtimeView(p.sessions.get(workerKey(t.id))),
         dshSessionId: dshSessionOf(p, workerKey(t.id)),
         modelSelection: t.modelSelection ?? null, model: taskModel(driver, p, t),
+        // How far its 怎么算完成 list has come, [done, total], for the 3/5 beside each task in the sidebar.
+        checks: t.checklist?.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : undefined,
         experience: taskExperience(t, { status: driver.status(p.id, workerKey(t.id)), children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)), lastTurn: p.turns.get(workerKey(t.id)), devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions),
       }))
       return {

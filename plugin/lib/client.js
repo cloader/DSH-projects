@@ -2412,18 +2412,41 @@ window.__ModuleLoader__.load({
 						h("span", { className: "mp4-time" }, r.time)))))));
 		}
 
+		/** A project's tasks by what each needs: 等你处理 (a decision or a failure), 进行中, 待验收, 已完成; empty groups left out. */
+		function taskGroups(threads) {
+			const list = threads || [];
+			return [
+				{ key: "yours", label: "等你处理", items: list.filter(t => !t.resolved && (t.state === "blocked" || t.state === "failed")) },
+				{ key: "running", label: "进行中", items: list.filter(isRunning) },
+				{ key: "review", label: "待验收", items: list.filter(t => !t.resolved && t.state === "review_ready") },
+				{ key: "done", label: "已完成", items: list.filter(t => t.state === "done") },
+			].filter(g => g.items.length);
+		}
+		/**
+		 * How far a task's 怎么算完成 list has come, as 3/5, while some of it is still open; nothing when it has no list,
+		 * when all of it is checked, or once the task is done. The project view has the list; the sidebar has [done, total].
+		 */
+		function taskProgress(t) {
+			if (!t || t.state === "done") return "";
+			const [done, total] = Array.isArray(t.checklist) && t.checklist.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : Array.isArray(t.checks) ? t.checks : [0, 0];
+			return total && done < total ? `${done}/${total}` : "";
+		}
+		function TaskProgress({ thread }) {
+			const text = taskProgress(thread);
+			return text ? h("span", { className: "mp4-row-progress", title: "怎么算完成：已做到 " + text }, text) : null;
+		}
 		function ProjectTasks({ project, onOpen, activeId }) {
 			// One line per task, as Codex lists its chats: status icon, title, time; the state and summary show on hover and in 任务详情.
 			const row = t => h("button", { key: t.id, type: "button", className: "mp4-row mp4-row-line" + (activeId === t.id ? " mp4-row-on" : ""), title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
 				h(StatusIcon, { status: taskStatus(t) }),
 				h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+				h(TaskProgress, { thread: t }),
 				h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? clock(t.updatedAt) : ""));
-			const waiting = project.threads.filter(isWaiting), running = project.threads.filter(isRunning), done = project.threads.filter(t => t.state === "done"), archived = project.threads.filter(t => t.resolved && t.state !== "done");
+			// Grouped by what each task needs, as Claude Projects groups its threads: yours to act on first, then running, then to accept.
+			const groups = taskGroups(project.threads), archived = project.threads.filter(t => t.resolved && t.state !== "done");
 			return h(React.Fragment, null,
-				waiting.length ? h(Section, { label: `待处理 ${waiting.length}` }, waiting.map(row)) : null,
-				running.length ? h(Section, { label: `进行中 ${running.length}` }, running.map(row)) : null,
-				done.length ? h(Section, { label: `已完成 ${done.length}` }, done.map(row)) : null,
-				waiting.length + running.length + done.length + archived.length === 0 ? h("p", { className: "mp4-muted" }, "还没有任务") : null,
+				groups.map(g => h(Section, { key: g.key, label: `${g.label} ${g.items.length}` }, g.items.map(row))),
+				groups.length + archived.length === 0 ? h("p", { className: "mp4-muted" }, "还没有任务") : null,
 				archived.length ? h("details", { className: "mp4-fold" }, h("summary", null, `已归档 ${archived.length}`), archived.map(row)) : null);
 		}
 
@@ -3196,6 +3219,7 @@ window.__ModuleLoader__.load({
 					h("button", { type: "button", className: "mp4-row" + (quiet ? " mp4-muted" : ""), title: `${t.title}，${state}`, onClick: () => openTask(p.id, t) },
 						h(StatusIcon, { status: taskStatus(t), size: 16 }), h("span", { className: "mp4-ell mp4-tree-title" }, t.title),
 						label ? h("span", { className: "mp4-muted mp4-tree-meta" }, label) : null,
+						h(TaskProgress, { thread: t }),
 						h("span", { className: "mp4-muted mp4-tree-meta mp4-tree-when" }, ago(t.updatedAt))),
 					canArchive ? h("button", { type: "button", className: "mp4-link-btn mp4-tree-archive", title: "从列表里收起。记录还在，项目的「已归档」里能找回", disabled: busy, onClick: () => archive(p, [t]) }, "归档") : null);
 			};
@@ -4188,6 +4212,36 @@ window.__ModuleLoader__.load({
 			const open = Object.values(project.decisions || {}).filter(d => d.threadId === thread.id && d.chosen == null && !d.withdrawn).sort((a, b) => a.seq - b.seq);
 			if (!open.length) return null;
 			return h("div", { className: "mp4-dock-asks" }, open.map(d => h(DecisionAsk, { key: d.id, project, decision: d, question: d.question, options: d.options || [], best: d.recommended })));
+		}
+		/**
+		 * The task's standing, pinned at the top of the composer's dock as Claude Projects pins a thread's status: what it waits
+		 * on now and who moves next. Nothing once the task is done or archived. Words come from the task's own summary.
+		 */
+		function taskStatusLine(project, thread) {
+			if (!thread || thread.resolved || thread.state === "done") return null;
+			const exp = thread.experience || {}, summary = exp.summary || {};
+			const asks = Object.values((project && project.decisions) || {}).filter(d => d.threadId === thread.id && d.chosen == null && !d.withdrawn).length;
+			const runner = thread.runner && thread.runner !== "dsh" ? EXECUTOR_NAMES[thread.runner] || thread.runner : "";
+			const worker = runner || thread.assigneeName || "执行者";
+			const now = (exp.execution?.active ? exp.execution.label : summary.progress || thread.summary) || "";
+			// The summary's 下一步 is the task's own next step, not the owner's: while it waits on a reply, it comes after that reply.
+			const [then, next] = thread.state === "review_ready" ? ["下一步 · 你", "查看交付并验收"]
+				: thread.state === "failed" ? ["下一步 · 你", "看看怎么恢复，在下面说重试或换个做法"]
+				: thread.state === "blocked" ? (asks ? ["下一步 · 你", `回答下面 ${asks} 个问题`] : [`你回复后 · ${worker}`, summary.next || ""])
+				: [`下一步 · ${worker}`, summary.next || ""];
+			return { head: taskPill(thread)[0], now, then, next, progress: taskProgress(thread) };
+		}
+		function TaskStatusDock({ sessionId }) {
+			const { project, thread } = useTaskOf(sessionId);
+			const line = taskStatusLine(project, thread);
+			if (!line) return null;
+			return h("div", { className: "mp4-dock-notes mp4-status", "data-mp4-status": thread.state },
+				h("div", { className: "mp4-status-row", title: [line.head, line.now].filter(Boolean).join("：") },
+					h(StatusIcon, { status: taskStatus(thread), size: 16 }), h("b", { className: "mp4-status-head" }, line.head),
+					line.now ? h("span", { className: "mp4-ell" }, line.now) : null,
+					line.progress ? h("span", { className: "mp4-row-progress" }, line.progress) : null),
+				line.next ? h("div", { className: "mp4-status-row mp4-status-next", title: `${line.then}：${line.next}` },
+					h("span", { className: "mp4-status-who" }, line.then), h("span", { className: "mp4-ell" }, line.next)) : null);
 		}
 		/** E2E #12: above the composer of a task's DSH conversation while another executor has the task: where typed words go. */
 		function TaskElsewhereDock({ sessionId }) {
@@ -5352,6 +5406,7 @@ html[data-theme="dark"],html.dark{--rx-gray-1:#111111;--rx-gray-2:#191919;--rx-g
 /* Above the composer the row sits in DSH's composer seat, whose fade is still see-through at its top: give it its own solid ground. DSH caps the composer card's width and centres it, so the side inset follows the card (16px only when the column is narrower than the cap); a fixed 16px left the row at the far left on a wide window. */
 .mp4-dock-notes{display:flex;flex-direction:column;gap:4px;padding:10px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 2px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 10px);font-size:14px;line-height:1.6;color:var(--mp4-fg2)}
 .mp4-dock-note{display:flex;align-items:center;gap:4px;min-width:0}
+.mp4-status-row{display:flex;align-items:center;gap:8px;min-width:0;line-height:24px}.mp4-status-head{flex:none;font-weight:500;color:var(--mp4-fg)}.mp4-status-next{padding-left:24px}.mp4-status-who{flex:none;color:var(--mp4-fg)}
 .mp4-shot-q{flex:none;margin-right:4px}.mp4-shot-alt{all:unset;box-sizing:border-box;cursor:pointer;min-width:0;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 8px;height:22px;line-height:24px;border:.5px solid var(--mp4-hair2);border-radius:8px;color:var(--mp4-fg);background:var(--mp4-bg);transition:background 250ms ease-out}.mp4-shot-alt:hover{background:var(--mp4-hover)}.mp4-shot-alt:focus-visible{outline:2px solid var(--mp4-fg3);outline-offset:1px}.mp4-dock-note .mp4-dock-x{margin-left:auto}.mp4-dock-note-text{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.mp4-dock-note .mp4-mem-link{flex:none}
 .mp4-dock-sugs{padding:12px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 8px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 12px)}
 .mp4-dock-sugs .mp4-sug{background:var(--mp4-bg)}.mp4-dock-sugs .mp4-sug:hover{background:linear-gradient(var(--mp4-hover),var(--mp4-hover)),var(--mp4-bg)}
@@ -5799,7 +5854,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-mark{display:block;image-rendering:pixelated}.mp4-mark-working rect:nth-child(n+46){animation:mp4-mark-blink 960ms steps(1,end) infinite}@keyframes mp4-mark-blink{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.mp4-mark-working rect{animation:none}}
 .mp4-letter-av{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;border-radius:8px;font-weight:600;line-height:1;color:color-mix(in srgb,var(--av-tint) 70%,var(--rx-gray-12));background-color:color-mix(in srgb,var(--av-tint) 16%,var(--rx-gray-1));background-image:repeating-conic-gradient(color-mix(in srgb,var(--av-tint) 10%,transparent) 0 25%,transparent 0 50%);background-size:4px 4px}
 .mp4-file-filter{height:32px;border-radius:8px;background:var(--mp4-fill);border-color:transparent}.mp4-file-filter:focus{background:var(--rx-gray-1);border-color:var(--rx-gray-7);box-shadow:none}.mp4-file-filter::-webkit-search-cancel-button{filter:grayscale(1);opacity:.45;cursor:pointer}
-.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}
+.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}.mp4-row-progress{flex:none;font-size:14px;line-height:24px;padding:0 8px;border-radius:8px;background:var(--rx-gray-3);color:var(--rx-gray-11);font-variant-numeric:tabular-nums}
 .mp-retention-dialog .mp-handoff-form>label{margin:0;padding:12px 16px;border:.5px solid var(--rx-gray-6);background:var(--rx-gray-1)}.mp-retention-dialog .mp-handoff-form>label+label{margin-top:-16px;border-top-width:0}.mp-retention-dialog .mp-handoff-form>label:first-of-type{border-radius:12px 12px 0 0}.mp-retention-dialog .mp-handoff-form>label:last-of-type{border-radius:0 0 12px 12px}.mp-retention-dialog .mp-handoff-form>label:first-of-type:last-of-type{border-radius:12px}
 .mp4-seg{flex:none;display:inline-flex;gap:4px;padding:4px;border-radius:8px;background:var(--rx-gray-3)}.mp4-seg>button{all:unset;cursor:pointer;padding:4px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-seg>button.mp4-seg-on{background:var(--rx-gray-1,#fff);color:var(--mp4-fg);font-weight:500;box-shadow:0 0 0 .5px var(--rx-gray-6)}.mp4-seg>button:disabled{opacity:.45;cursor:default}.mp4-seg>button:focus-visible{outline:2px solid var(--rx-blue-9);outline-offset:1px}
 .mp4-kb{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;align-items:start}
@@ -5908,6 +5963,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			for (const tab of MIRA_TABS) { tabType(tab.id, tab.kind, tab.title, { id: tab.id, order: tab.order, description: () => tab.desc }, tab.quiet ? "quiet" : "mira"); tabBody(tab.id, tab.body); }
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-suggestions", order: 5, locale: NS, inject: (sessionId) => ({ sessionId }) }, MiraSuggestions)), "mira-projects: Mira suggestions");
 			// Inside a task: what it waits on the owner to decide, above the composer.
+			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-status", order: -1, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskStatusDock)), "mira-projects: task status");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-decisions", order: 4, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskDecisionDock)), "mira-projects: task decisions");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-task-elsewhere", order: 3.5, locale: NS, inject: (sessionId) => ({ sessionId }) }, TaskElsewhereDock)), "mira-projects: task elsewhere");
 			ctx.effect(() => ctx.slots.inject("conversation.input.dock", () => ctx.slots.register({ name: "conversation.input.dock", id: "mira-shot", order: 2, locale: NS, inject: (sessionId) => ({ sessionId }) }, ShotDock)), "mira-projects: screenshot dock");
@@ -6026,7 +6082,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
