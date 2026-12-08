@@ -158,6 +158,11 @@ window.__ModuleLoader__.load({
 		function useServerSnapshot(url, initial) {
 			const [state, setState] = useState(() => cachedSnapshot(url, initial)), [prevUrl, setPrevUrl] = useState(url), feed = revisions(), revision = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
 			if (prevUrl !== url) { setPrevUrl(url); setState(cachedSnapshot(url, initial)); }
+			// The first revision number the page learns is where it already is, not a change: fetching again for it cancels
+			// the fetch already on its way (one more round trip, over a second on a slow line). Later numbers fetch again.
+			const firstRev = useRef(null);
+			if (firstRev.current === null && revision.rev >= 0) firstRev.current = revision.rev;
+			const changeKey = revision.rev < 0 || revision.rev === firstRev.current ? "start" : revision.rev;
 			useEffect(() => {
 				const abort = new AbortController();let alive = true;
 				const pause = ms => new Promise(resolve => {
@@ -175,7 +180,7 @@ window.__ModuleLoader__.load({
 					} catch (error) { if (!alive) return;setState(old => ({ ...old, loaded: true, error: error.message }));await pause(2000); }
 				} })();
 				return () => { alive = false;abort.abort(); };
-			}, [url, revision.rev]);
+			}, [url, changeKey]);
 			return revision.error && !state.error ? { ...state, error: revision.error } : state;
 		}
 		/**
@@ -203,7 +208,9 @@ window.__ModuleLoader__.load({
 					listeners.add(listener);
 					if (users++ === 0) {
 						load(); timer = setInterval(load, 20000);
-						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev !== seenRev) { seenRev = rev; load(); } });
+						// The load just started already reads the current state: the first revision number it learns is not a change.
+						seenRev = revision.getSnapshot().rev;
+						offRevision = revision.subscribe(() => { const rev = revision.getSnapshot().rev; if (rev === seenRev) return; const first = seenRev < 0; seenRev = rev; if (!first) load(); });
 					}
 					return () => {
 						listeners.delete(listener);
