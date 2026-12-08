@@ -10,6 +10,7 @@ import { homedir } from 'node:os'
 import { dockHtml } from './dock.js'
 import { HUB_ID, todayView } from './hub.js'
 import { cardCovered } from './today.js'
+import { createHash } from 'node:crypto'
 import { diaryHtml } from './dream.js'
 import { todayHtml } from './today-page.js'
 import { conversationDetail, historyWindowDetail, workersView } from './workers-view.js'
@@ -39,6 +40,23 @@ function json(value, status = 200) {
     status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' },
   })
+}
+
+/**
+ * A page's read that it may already hold. Every change anywhere bumps the revision and each open page reads its views
+ * again, mostly to find them as they were. The page sends the mark of what it holds (x-mp-have); when the view is the same
+ * apart from the revision number and the server's clock, the answer is a few bytes ({ same: true, rev, now, retentionNow })
+ * instead of the whole view.
+ */
+export function viewMark(value) {
+  const { rev: _rev, now: _now, ...rest } = value ?? {}
+  if (rest.retention && typeof rest.retention === 'object') { const { now: _clock, ...retention } = rest.retention; rest.retention = retention }
+  return createHash('sha256').update(JSON.stringify(rest)).digest('base64url').slice(0, 22)
+}
+function view(request, value) {
+  const mark = viewMark(value), headers = { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-mp-mark': mark }
+  if (request.headers.get('x-mp-have') === mark) return new Response(JSON.stringify({ same: true, rev: value?.rev, now: value?.now, retentionNow: value?.retention?.now }), { status: 200, headers })
+  return new Response(JSON.stringify(value), { status: 200, headers })
 }
 
 function memberName(project, author) {
@@ -408,7 +426,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
           if (!waiting) mira?.maybeMorning(project)
         }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()])
-        return json(snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions))
+        return view(request, snapshot(store, driver, projectId, hub?.store, devices, deviceExecutions))
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }
@@ -438,7 +456,7 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
     const url = new URL(request.url), since = Number(url.searchParams.get('since'))
     if (url.searchParams.get('wait') === '1' && Number.isFinite(since)) await waitForChange(since, request.signal)
     if (!hub?.personal) return json({ enabled: false, rev: rev() })
-    try { return json({ rev: rev(), ...personalOnly().snapshot({ ...(url.searchParams.has('before') ? { before: Number(url.searchParams.get('before')) } : {}) }) }) }
+    try { return view(request, { rev: rev(), ...personalOnly().snapshot({ ...(url.searchParams.has('before') ? { before: Number(url.searchParams.get('before')) } : {}) }) }) }
     catch (error) { return json({ error: String(error?.message ?? error) }, 400) }
   } })
   const disposeSource = ctx.connection.fetch.register({ path: '/api/mira-projects/personal/source', methods: ['GET'], requestBody: 'buffered', fetch: async request => {
@@ -481,11 +499,11 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
         // Opening the board is the moment for the morning or evening recap when the host slept through it.
         if (!waiting) { hub?.service.maybeMorning(); hub?.service.maybeEvening() }
         const deviceExecutions = await devices?.executionStates([...store.projects.values()]) ?? new Map()
-        const view = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
+        const todayData = todayView(store, hub?.store, { day: url.searchParams.get('day') || undefined, status: (p, k) => driver.status(p, k),
           execution: (p, t) => taskExperience(t, { status: driver.status(p.id, workerKey(t.id)),
             children: sessionHistory(p, workerKey(t.id)).flatMap(s => executionChildren(driver, s.id)),
             devices: deviceExecutions.get(p.id + '|' + workerKey(t.id)) }, p.decisions).execution })
-        return json({ rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...view, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
+        return view(request, { rev: rev(), hubStatus: hub ? hub.driver.status(HUB_ID, MIRA) : 'off', ...todayData, ...(hub?.history ? { computer: { live: hub.history.live() } } : {}), ...(hub?.dream ? { dream: hub.dream.view() } : {}) })
       } catch (error) {
         return json({ error: String(error?.message ?? error) }, 500)
       }

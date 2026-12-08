@@ -150,6 +150,27 @@ window.__ModuleLoader__.load({
 		}
 		const snapshotCache = new Map();
 		function cachedSnapshot(url, initial) { return snapshotCache.get(url) ?? initial; }
+		/**
+		 * Read a view, telling the server what this page already holds: an unchanged view comes back as { same: true }
+		 * (a few bytes, not the whole view) and the held one stays. Unchanged: { same: true, rev }, else the new body.
+		 */
+		const viewMarks = new Map();
+		/** The held view, brought up to the server's revision number and clock from an "unchanged" answer. */
+		function heldView(held, same) {
+			const next = { ...held, rev: same.rev, loaded: true, error: null };
+			if (same.now !== undefined) next.now = same.now;
+			if (same.retentionNow !== undefined && held.retention) next.retention = { ...held.retention, now: same.retentionNow };
+			return next;
+		}
+		async function readView(url, signal) {
+			const have = snapshotCache.has(url) ? viewMarks.get(url) : undefined;
+			const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal, headers: have ? { "x-mp-have": have } : {} }), body = await response.json();
+			if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
+			const mark = response.headers.get("x-mp-mark");
+			if (body.same === true && have && mark === have) return { same: true, rev: body.rev, now: body.now, retentionNow: body.retentionNow };
+			if (mark) viewMarks.set(url, mark); else viewMarks.delete(url);
+			return body;
+		}
 		function rememberSnapshot(url, state) {
 			snapshotCache.delete(url); snapshotCache.set(url, state);
 			if (snapshotCache.size > 30) snapshotCache.delete(snapshotCache.keys().next().value);
@@ -171,9 +192,9 @@ window.__ModuleLoader__.load({
 				});
 				(async () => { while (alive) {
 					try {
-						const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: abort.signal }), body = await response.json();
-						if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-						if (alive) setState(rememberSnapshot(url, { ...body, loaded: true, error: null }));
+						const body = await readView(url, abort.signal);
+						// Unchanged: the held view stays, with the new revision number (some panels refresh on it).
+						if (alive) setState(old => rememberSnapshot(url, body.same === true ? heldView(cachedSnapshot(url, old), body) : { ...body, loaded: true, error: null }));
 						// Child execution and device presence can change without a
 						// domain event. Preserve periodic refresh using short reads.
 						await pause(20000);
@@ -197,9 +218,9 @@ window.__ModuleLoader__.load({
 			const load = async () => {
 				abort?.abort(); const controller = abort = new AbortController();
 				try {
-					const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal }), body = await response.json();
-					if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-					state = rememberSnapshot(url, { ...body, loaded: true, error: null });
+					const body = await readView(url, controller.signal);
+					// Unchanged: the held view stays, with the new revision number (some panels refresh on it).
+					state = rememberSnapshot(url, body.same === true ? heldView(cachedSnapshot(url, state), body) : { ...body, loaded: true, error: null });
 				} catch (error) { if (controller.signal.aborted) return; state = { ...state, loaded: true, error: error.message }; }
 				emit();
 			};
@@ -6005,7 +6026,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
