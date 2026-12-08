@@ -1,3 +1,4 @@
+import { registerGeminiSearch } from './gemini-search.js'
 /**
  * mira-projects: a Projects-style group chat for DSH.
  *
@@ -13,6 +14,9 @@
 import { homedir } from 'node:os'
 import { createHash } from 'node:crypto'
 import { join } from 'node:path'
+import { mkdirSync, realpathSync } from 'node:fs'
+import { HandsProcess } from '../computer/hands.mjs'
+import { baseFor } from '../computer/paths.mjs'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { createUserMessage, BlockAssembler } from '@deepseek-ai/dsh-llm'
 import { installModelSelection } from '@deepseek-ai/dsh-agent'
@@ -46,6 +50,10 @@ import { Followups } from './followups.js'
 import { FeishuAttention } from './attention.js'
 import { FeishuLive } from './feishu-live.js'
 import { MacFiles } from './mac-files.js'
+import { Computers } from './computers.js'
+import { ComputerProgram } from './computer-program.js'
+import { computerNote, hereNote } from './computer-tools.js'
+import { computerLook } from './computer-look.js'
 import { Shots } from './shots.js'
 import { BoardDigest } from './board-digest.js'
 import { ExternalRuntime } from './external-runtime.js'
@@ -58,6 +66,7 @@ export const inject = ['tools', 'agents', 'sessions', 'connection', 'systemPromp
  * @param {{ dataDir?: string }} [config]
  */
 export function apply(ctx, config = {}) {
+  if (config.webSearch?.provider !== false) ctx.inject(['web'], webCtx => registerGeminiSearch(webCtx, config.webSearch))
   if (config.runtime === 'container-node') return import('./runtime/node-plugin.js').then(module => module.applyContainerNode(ctx))
   if (config.runtime === 'postgres-lab') return import('./runtime/plugin.js').then(module => module.applyPostgresLab(ctx, config))
   const home = process.env.DSH_HOME?.trim() || join(homedir(), '.dsh')
@@ -68,7 +77,7 @@ export function apply(ctx, config = {}) {
   // Every plugin tool and who may see it. DSH's tools.register has no visibility option, so a project Session masks the
   // ones that are not its role's when it is set up (Mira's Session keeps her own allow-list).
   const pluginTools = []
-  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, toolPolicy: agent => {
+  const driver = new Driver(ctx, store, makeMessage, { installModelSelection, liveContext: (_project, key) => key === COORDINATOR || key.startsWith('w:') ? driver.computers?.hereText?.(key === COORDINATOR ? 'coordinator' : 'executor') ?? '' : '', toolPolicy: agent => {
     try { maskPluginTools(agent, pluginTools) } catch (error) { ctx.logger.warn(`mira-projects: could not hide other roles' tools from ${agent.id}`, error) }
   } })
   const blobs = new FileBlobs(join(root, '_files'), { quotaBytes: config.fileQuotaBytes })
@@ -91,6 +100,12 @@ export function apply(ctx, config = {}) {
   const automations = new ProjectAutomations(ctx, store, driver);actions.automations = automations
   const gitlab = new GitLabWorkflow(store, actions, { logger: ctx.logger })
   // With the hub on, the morning recap is one across all projects instead of one per project.
+  // Owner 2026-12-01: a model picked in a conversation's own model menu becomes that task's or assistant's model (driver.js
+  // adoptSessionPick). DSH records such a pick in the conversation as model/selection and announces every event globally.
+  ctx.on('session/event', (session, event) => {
+    if (event?.type !== 'model/selection') return
+    try { driver.adoptSessionPick(session?.id, event.data) } catch (error) { ctx.logger.warn('mira-projects: could not record a model pick', error) }
+  }, { global: true })
   const mira = new MiraService(store, driver, actions, {}, { morning: config.hub === false })
 
   // The hub: Mira above all projects, in its own log beside the projects (see hub.js).
@@ -106,7 +121,7 @@ export function apply(ctx, config = {}) {
       // without this, a Session of an assistant with a model set cannot start (found 2026-11-18).
       installModelSelection,
       rolePrompt: project => hubRolePrompt(project),
-      liveContext: hubLiveContext,
+      liveContext: (hubProject, key) => [hubLiveContext(hubProject, key), hub?.computers?.hereText?.('assistant')].filter(Boolean).join('\n\n'),
       wakeText: hubWakeText,
       continuityNotice: () => hubContinuity(),
       toolPolicy: agent => restrictPersonalAgent(agent, personalTools, join(home, 'attachments')),
@@ -114,6 +129,10 @@ export function apply(ctx, config = {}) {
       unanswered: '用户在个人助理对话里提了问题。请先hub_inbox_read，再用hub_reply回答并带实际来源；没有资料要明确说明。不要把回复写成项目消息。',
       nudge: '<mira-wake reason="no_platform_call">\n上一轮你没有调用任何平台工具，用户什么也没看到。个人对话或重试请求用hub_reply回答原问题，事实带检索来源；写回顾用recap_write，递卡用hub_card_propose，记忆用hub_memory_write。没有个人问题且无需回顾才用hub_no_reply。\n</mira-wake>',
     })
+    ctx.on('session/event', (session, event) => {
+      if (event?.type !== 'model/selection') return
+      try { hubDriver.adoptSessionPick(session?.id, event.data) } catch (error) { ctx.logger.warn('mira-projects: could not record a model pick', error) }
+    }, { global: true })
     const hubActions = new HubActions(hubStore, hubDriver, store, actions)
     hub = { store: hubStore, driver: hubDriver, actions: hubActions, service: new HubService(hubStore, hubActions, store), retention }
     hub.observations = new Observations(hubStore, store, { root: join(root, '_observation-images'), quotaBytes: config.observationQuotaBytes, retention, notify: event => hubDriver.deliver(event, 'attention') })
@@ -128,7 +147,28 @@ export function apply(ctx, config = {}) {
       // 截图来问: the screenshot shortcut on the owner's computer hands its picture in through the same entrance; one side
       // call (defined below, called only later) picks the conversation it belongs to.
       hub.shots = new Shots({ hubStore, projects: store, root: join(root, '_shots'), logger: ctx.logger, complete: call => sideCall('mira-shot-match', 3000)(call), personal: () => hub.personal })
-      const gateway = new DeviceGateway({ observations: hub.observations, files: hub.macFiles, shots: hub.shots, devices: loadDeviceTokens(deviceTokenFile), logger: ctx.logger })
+      // The owner's own computers as places to run (computers.js): they come in through the same entrance, with their own keys.
+      hub.computers = new Computers({ hubStore, logger: ctx.logger })
+      hub.computers.program = new ComputerProgram({ url: config.computersUrl })
+      hub.computers.noteText = (project, key) => computerNote(hub.computers, project, key)
+      hub.computers.hereText = role => hereNote(hub.computers, role)
+      hub.computers.onReady = id => driver.computerReady(id)
+      hub.computers.hostName = typeof config.hostName === 'string' && config.hostName.trim() ? config.hostName.trim().slice(0, 20) : '总台'
+      driver.computers = hub.computers
+      // This machine is one more place the tasks on the other computers can look at: the project's folder here, and the
+      // folders listed in the plugin's settings (hostFolders: [{ label, path }]), read-only.
+      const hostFolders = (Array.isArray(config.hostFolders) ? config.hostFolders : []).filter(f => typeof f?.path === 'string' && f.path.startsWith('/')).slice(0, 20).map((f, i) => ({ id: `h${i + 1}`, label: String(f.label || f.path).slice(0, 80), path: f.path, write: false }))
+      const hostHands = new HandsProcess({ value: { folders: hostFolders, level: 'folder', screen: false, path: '', projects: {}, workspace: join(root, '_folders') }, save() {} })
+      hostHands.here.base = args => {
+        if (args?.base?.folder) return baseFor(hostHands.settings, args.base)
+        const project = store.get(args?.base?.project?.id), path = project.cwd ?? defaultFolder(store, project)
+        mkdirSync(path, { recursive: true })
+        return { path: realpathSync(path), write: false, label: project.name }
+      }
+      hub.computers.setHost({ name: hub.computers.hostName, hands: hostHands, folders: hostFolders })
+      hub.computers.looker = computerLook({ computers: hub.computers, store, files, hubStore: hub.store })
+      ctx.effect(() => () => { hub.computers.stop(); hostHands.close() }, 'mira-projects: computers')
+      const gateway = new DeviceGateway({ observations: hub.observations, files: hub.macFiles, shots: hub.shots, computers: hub.computers, program: hub.computers.program, devices: loadDeviceTokens(deviceTokenFile), logger: ctx.logger })
       const port = Number(config.devicePort ?? process.env.MIRA_DEVICE_PORT ?? 18199)
       ctx.effect(() => {
         gateway.listen(port).then(bound => ctx.logger.info?.(`mira-projects: device entrance on 127.0.0.1:${bound}`), error => ctx.logger.warn('mira-projects: device entrance did not start', error))
@@ -140,7 +180,11 @@ export function apply(ctx, config = {}) {
     // v4: one side call to DSH's default model (the way DSH titles sessions): no conversation, no tools, nothing the owner did
     // not already let the device send. The computer's history and the owed-reply check each make one per window or conversation.
     const sideCall = (kind, maxTokens = 4000) => async ({ system, input }) => {
-      const llm = ctx.get('llm'), route = hubDriver.defaultModel()
+      // Owner 2026-12-01: DSH makes every model picked in a conversation's menu the new default, so background calls that
+      // follow the default quietly moved onto whatever was picked last (a GPT quota, Gemini on the company project).
+      // The plugin setting sideCallModel pins them; without it they follow DSH's default as before.
+      const pinned = config.sideCallModel && typeof config.sideCallModel.provider === 'string' && typeof config.sideCallModel.model === 'string' ? config.sideCallModel : null
+      const llm = ctx.get('llm'), route = pinned ?? hubDriver.defaultModel()
       if (!llm || !route?.provider) throw new Error('DSH 默认模型尚未就绪')
       const signal = AbortSignal.timeout(120_000)
       const call = await llm.prepareCall({ provider: route.provider, model: route.model, maxTokens }, signal,
@@ -174,20 +218,27 @@ export function apply(ctx, config = {}) {
       timer.unref()
       return () => { clearInterval(timer);hub.observations.close() }
     }, 'mira-projects: observation maintenance')
-    for (const { definition } of createHubTools({ defineTool, hubStore, hubDriver, hubActions, projects: store, projectDriver: driver, personal: hub.personal, feishuLive: hub.feishuLive, macFiles: hub.macFiles })) {
+    for (const { definition } of createHubTools({ defineTool, hubStore, hubDriver, hubActions, projects: store, projectDriver: driver, personal: hub.personal, feishuLive: hub.feishuLive, macFiles: hub.macFiles, computers: hub.computers })) {
       personalTools.add(definition.name)
       pluginTools.push({ name: definition.name, visible: visibleToHub(hubStore) })
       ctx.effect(() => ctx.tools.register(definition), `mira-projects: hub tool ${definition.name}`)
     }
   }
 
-  const projectTools = createTools({ defineTool, store, driver, actions, files, devices })
+  const computers = hub?.computers
+  const projectTools = createTools({ defineTool, store, driver, actions, files, devices, computers, attachments: () => {
+    const service = ctx.get('attachments')
+    if (!service) throw new Error('图片服务尚未就绪')
+    return service
+  } })
   const external = new ExternalRuntime(ctx, store, driver, actions, projectTools, {
-    root: join(root, '_external-runtime'), executables: config.externalRuntimeExecutables, profiles: config.externalRuntimeProfiles,
+    root: join(root, '_external-runtime'), executables: config.externalRuntimeExecutables, profiles: config.externalRuntimeProfiles, models: config.externalRuntimeModels, modelChoices: config.externalRuntimeModelChoices, computers, files,
   })
   driver.external = external
-  for (const { role, definition } of projectTools) {
-    pluginTools.push({ name: definition.name, visible: visibleTo(store, role) })
+  for (const { role, hands, definition } of projectTools) {
+    // The computer_ tools show only once the owner has added a computer; until then no session carries them.
+    const visible = visibleTo(store, role)
+    pluginTools.push({ name: definition.name, visible: hands ? input => computers.any() && visible(input) : visible })
     ctx.effect(() => ctx.tools.register(definition), `mira-projects: tool ${definition.name}`)
   }
 
@@ -248,6 +299,10 @@ export function apply(ctx, config = {}) {
     if (task?.key?.startsWith('w:')) {
       const paths = toolPaths(event.data?.message)
       if (paths.length) try { actions.noteInputs({ projectId: task.projectId, threadId: task.key.slice(2), paths }) } catch (error) { ctx.logger.warn('mira-projects: recording a task\'s inputs failed', error) }
+      // What the executor says in plain text is what the owner reads in the task: the task records it for other tasks and memory.
+      const said = finalText(event.data?.message)
+      if (said) try { actions.mirrorWorkerText({ projectId: task.projectId, threadId: task.key.slice(2), text: said }) } catch (error) { ctx.logger.warn('mira-projects: recording a task reply failed', error) }
+      return
     }
     // Mira's answer to words typed in her Session. Her woken turns answer through hub_reply and end in tools, so a text there is not recorded.
     if (hub?.store.bySession(session?.id)?.key === MIRA) {
@@ -284,7 +339,7 @@ export function apply(ctx, config = {}) {
     }, 'mira-projects: native schedule')
   })
 
-  ctx.effect(() => registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices }), 'mira-projects: routes')
+  ctx.effect(() => registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices, computers }), 'mira-projects: routes')
   ctx.effect(() => automations.start(), 'mira-projects: automation bridge')
   ctx.effect(() => gitlab.start(), 'mira-projects: GitLab workflow')
   ctx.effect(() => mira.start(), 'mira-projects: mira')

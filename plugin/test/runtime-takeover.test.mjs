@@ -9,7 +9,7 @@ import { ProjectStore, workerKey } from '../lib/store.js'
 import { Driver } from '../lib/driver.js'
 import { Actions } from '../lib/actions.js'
 import { createTools } from '../lib/tools.js'
-import { ExternalRuntime, runtimeView } from '../lib/external-runtime.js'
+import { ExternalRuntime, runtimeView, OAR_PROVIDERS } from '../lib/external-runtime.js'
 
 // A stand-in for Claude Code: it does one turn through the project tools like the real one, logs how it was started
 // and what it was told, and can be made to fail the two ways the real one does.
@@ -89,7 +89,7 @@ function setup(t) {
   const tools = createTools({ defineTool: definition => definition, store, driver, actions })
   const runtimes = []
   const runtime = options => {
-    const made = new ExternalRuntime(ctx, store, driver, actions, tools, { root: join(root, `runtime-${runtimes.length}`), timeoutMs: 20_000, inactivityMs: 10_000, ...options })
+    const made = new ExternalRuntime(ctx, store, driver, actions, tools, { root: join(root, `runtime-${runtimes.length}`), timeoutMs: 20_000, inactivityMs: 10_000, loadOar: async () => null, ...options })
     runtimes.push(made)
     return made
   }
@@ -132,8 +132,12 @@ function post(socketPath, path, body) {
 
 test('available() says which outside runners this machine can start', t => {
   const { runtime } = setup(t)
-  assert.deepEqual(runtime({ executables: { claude: process.execPath, codex: '/nonexistent/bin/codex' } }).available(), { claude: true, codex: false })
-  assert.deepEqual(runtime({ executables: { claude: 'sh', codex: 'definitely-not-a-real-binary-xyz' } }).available(), { claude: true, codex: false })
+  // 2026-11-25: oar's runners are listed too, false until oar has answered (here there is no oar at all).
+  const legacy = value => ({ claude: value.claude, codex: value.codex })
+  const first = runtime({ executables: { claude: process.execPath, codex: '/nonexistent/bin/codex' } }).available()
+  assert.deepEqual(legacy(first), { claude: true, codex: false })
+  assert.ok(OAR_PROVIDERS.every(id => first[id] === false))
+  assert.deepEqual(legacy(runtime({ executables: { claude: 'sh', codex: 'definitely-not-a-real-binary-xyz' } }).available()), { claude: true, codex: false })
 })
 
 test('the takeover command is made on demand, names the configured executable, and its bridge answers', async t => {

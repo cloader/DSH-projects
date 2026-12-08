@@ -466,6 +466,15 @@ export class PersonalMira {
     return this.recordAction({ kind: 'model', text: value ? `记下了${where}的模型策略` : `清掉了${where}的模型策略`, sub: value.slice(0, 80), projectId: projectId ?? null, messageId })
   }
 
+  recentActivity() {
+    const events = this.hub.events, picked = []
+    for (let i = events.length - 1; i >= 0 && picked.length < 1000; i--) {
+      const e = events[i]
+      if (e.type === 'observation.accepted' || e.type === 'connector.record' && this.connectors?.isCurrent(e)) picked.push(e)
+    }
+    return [...this.hub.pc, ...picked].map(e => this.materialize(this.hub, e)).filter(Boolean).sort((a, b) => b.happenedAt - a.happenedAt).slice(0, 20)
+  }
+
   snapshot({ before, limit = 100 } = {}) {
     if (before !== undefined && (!Number.isSafeInteger(before) || before < 1)) throw new Error('历史消息游标无效')
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new Error('历史消息每页1–100条')
@@ -479,7 +488,7 @@ export class PersonalMira {
       actions: this.hub.events.filter(e => e.type === 'personal.action').slice(-100).map(e => ({ seq: e.seq, at: e.at, kind: e.actionKind, text: e.text, sub: e.sub ?? null, projectId: e.projectRef, threadId: e.threadId, sourceMessageId: e.sourceMessageId })),
       projects: [...this.projects.projects.values()].filter(p => !p.hub).map(p => ({ id: p.id, name: p.name, threads: p.threadOrder.length,
         waiting: [...p.threads.values()].filter(t => !t.resolved && ['blocked', 'review_ready', 'failed'].includes(t.state)).length })),
-      activity: [...this.hub.pc, ...this.hub.events.filter(e => e.type === 'observation.accepted' || e.type === 'connector.record' && this.connectors?.isCurrent(e))].map(e => this.materialize(this.hub, e)).filter(Boolean).sort((a, b) => b.happenedAt - a.happenedAt).slice(0, 20),
+      activity: this.recentActivity(),
       observationDevices: this.observations?.snapshot({ limit: 1 }).devices ?? [],
       retention: this.retention?.snapshot() ?? null,
       connectors: this.connectors?.snapshot() ?? { configured: false, items: [], label: '邮件与飞书连接器尚未配置' },

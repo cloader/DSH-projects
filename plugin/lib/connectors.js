@@ -3,6 +3,7 @@ import { constants, openSync, closeSync, fstatSync, readFileSync, writeFileSync,
 import { join, isAbsolute, dirname } from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { connectorPage, hash } from './connector-adapters.js'
+import { accessTokenFor, validCredential } from './connector-auth.js'
 const id=value=>{if(typeof value!=='string'||!/^[\w-]{1,100}$/.test(value))throw Error('连接器标识无效');return value}
 function privateJSON(file) {
   if(!isAbsolute(file))throw Error('来源设置需要绝对路径')
@@ -12,9 +13,9 @@ function privateJSON(file) {
 function definition(raw,{allowLoopback=false}={}) {
   if(!raw||typeof raw!=='object'||Object.keys(raw).some(k=>!['id','name','provider','accountId','chatId','credentialFile','origin'].includes(k)))throw Error('来源设置字段无效')
   id(raw.id)
-  if(!['graph-mail','feishu-chat'].includes(raw.provider)||typeof raw.name!=='string'||!raw.name.trim()||raw.name.length>80||!raw.name.isWellFormed()||typeof raw.accountId!=='string'||!raw.accountId||raw.accountId.length>256||!raw.accountId.isWellFormed()||!isAbsolute(raw.credentialFile||''))throw Error('来源类型、名称或私有凭据位置无效')
+  if(!['graph-mail','feishu-chat','gmail','qq-mail','imap-mail'].includes(raw.provider)||typeof raw.name!=='string'||!raw.name.trim()||raw.name.length>80||!raw.name.isWellFormed()||typeof raw.accountId!=='string'||!raw.accountId||raw.accountId.length>256||!raw.accountId.isWellFormed()||!isAbsolute(raw.credentialFile||''))throw Error('来源类型、名称或私有凭据位置无效')
   if(raw.provider==='feishu-chat'&&!/^oc_[\w-]{1,128}$/.test(raw.chatId||''))throw Error('飞书需明确选择单个会话')
-  const canonical=raw.provider==='graph-mail'?'https://graph.microsoft.com':'https://open.feishu.cn',origin=raw.origin||canonical
+  const canonical={ 'graph-mail':'https://graph.microsoft.com', 'feishu-chat':'https://open.feishu.cn', gmail:'https://gmail.googleapis.com', 'qq-mail':'https://api.mail.qq.com', 'imap-mail':'https://imap.gmail.com' }[raw.provider],origin=raw.origin||canonical
   let url;try{url=new URL(origin)}catch{throw Error('来源服务地址无效')}
   if(url.origin!==origin||origin!==canonical&&!(allowLoopback&&url.protocol==='http:'&&['127.0.0.1','[::1]'].includes(url.hostname)))throw Error('来源服务地址不在已支持范围')
   return {...raw,origin,scope:hash({provider:raw.provider,origin,accountId:raw.accountId,chatId:raw.chatId??null})}
@@ -30,8 +31,8 @@ function privateWrite(file,value) {
   try {renameSync(temp,file);const directory=openSync(dirname(file),constants.O_RDONLY);try{fsyncSync(directory)}finally{closeSync(directory)}}finally{try{unlinkSync(temp)}catch{}}
 }
 export class Connectors {
-  constructor(store,{configs=[],root,now=Date.now,fetch:fetcher=fetch,allowLoopback=false,retention}={}) {
-    this.store=store;this.now=now;this.retention=retention;this.fetch=fetcher;this.root=root||join(store.root,'_connector-state');this.closed=false
+  constructor(store,{configs=[],root,now=Date.now,fetch:fetcher=fetch,allowLoopback=false,retention,tlsConnect}={}) {
+    this.store=store;this.now=now;this.retention=retention;this.fetch=fetcher;this.tlsConnect=tlsConnect;this.root=root||join(store.root,'_connector-state');this.closed=false
     this.configs=new Map();this.registered=new Map();this.policies=new Map();this.statuses=new Map();this.records=new Map();this.requests=new Map();this.busy=new Map()
     mkdirSync(this.root,{recursive:true,mode:0o700});const stat=lstatSync(this.root);if(!stat.isDirectory()||stat.isSymbolicLink()||stat.uid!==process.getuid()||stat.mode&0o077)throw Error('连接器状态目录须为当前用户私有目录')
     for(const e of this.hub.events)this.fold(e)
@@ -76,12 +77,18 @@ export class Connectors {
     const policy=this.policies.get(config.id),status=this.statuses.get(config.id)
     if(this.closed||!policy?.enabled||this.busy.has(config.id))return
     const saved=this.cursor(config.id,policy.seq),last=status?.revision===policy.seq?status:null
-    let token,tokenHash
-    try {const credential=privateJSON(config.credentialFile);if(credential.accountId!==config.accountId||typeof credential.token!=='string'||!/^[\x21-\x7e]{16,8192}$/.test(credential.token))throw Error();token=credential.token;tokenHash=hash(token)}catch{if(last?.state!=='authentication-required'||last?.credentialUnavailable!==true)this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,state:'authentication-required',credentialUnavailable:true,error:'来源凭据不可用，请在私有设置中更新',nextAttemptAt:0,failures:0});return}
+    let credential,tokenHash
+    try {credential=privateJSON(config.credentialFile);if(!validCredential(credential,config.accountId))throw Error();tokenHash=hash(credential)}catch{if(last?.state!=='authentication-required'||last?.credentialUnavailable!==true)this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,state:'authentication-required',credentialUnavailable:true,error:'来源凭据不可用，请在私有设置中更新',nextAttemptAt:0,failures:0});return}
     if(last?.state==='resync-required'||last?.state==='authentication-required'&&!last.credentialUnavailable&&saved.tokenHash===tokenHash||last?.nextAttemptAt>this.now())return
     const abort=new AbortController();this.busy.set(config.id,abort);const timer=setTimeout(()=>abort.abort(),20000)
     try {
-      const page=await connectorPage(config,{cursor:saved.cursor,since:policy.since,now:this.now(),token,fetch:this.fetch,signal:abort.signal})
+      let token
+      try {token=await accessTokenFor(config,{credential,fetch:this.fetch,now:this.now,write:value=>privateWrite(config.credentialFile,value),signal:abort.signal})}
+      catch(error) {
+        if(error?.code==='AUTHENTICATION_REQUIRED'&&this.current(config.id,policy.seq))this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,credentialUnavailable:false,state:'authentication-required',error:error.message,failures:0,lastSyncAt:last?.lastSyncAt??null,nextAttemptAt:0})
+        return
+      }
+      const page=await connectorPage(config,{cursor:saved.cursor,since:policy.since,now:this.now(),token,fetch:this.fetch,signal:abort.signal,tlsConnect:this.tlsConnect})
       if(!this.current(config.id,policy.seq))return
       try {
         const current=privateJSON(config.credentialFile)
@@ -94,7 +101,7 @@ export class Connectors {
         this.append({type:'connector.record',connectorId:config.id,connectorName:config.name,provider:config.provider,scope:config.scope,...item,receivedAt:this.now(),fingerprint})
       }
       this.sync();this.checkpoint(config.id,{revision:policy.seq,cursor:page.cursor,tokenHash})
-      this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,state:'ready',error:'',lastSyncAt:this.now(),caughtUp:page.caughtUp,nextAttemptAt:this.now()+(page.caughtUp?60000:1000),failures:0})
+      this.append({type:'connector.status',connectorId:config.id,revision:policy.seq,state:'ready',error:'',lastSyncAt:this.now(),caughtUp:page.caughtUp,nextAttemptAt:this.now()+(page.caughtUp?(page.pollAfterMs??60000):1000),failures:0})
     } catch(error) {
       if(!this.current(config.id,policy.seq))return
       const failures=(last?.failures??0)+1,auth=['AUTHENTICATION_REQUIRED','CREDENTIAL_CHANGED'].includes(error.code),retry=Math.max(error.retryMs??0,Math.min(3600000,60000*2**Math.min(failures-1,6)))
@@ -108,6 +115,6 @@ export class Connectors {
   close(){this.closed=true;clearInterval(this.timer);for(const abort of this.busy.values())abort.abort();this.off?.()}
   snapshot(){return{activity:[...this.records.values()].filter(e=>!e.deleted&&!this.expired(e)).sort((a,b)=>b.occurredAt-a.occurredAt||b.seq-a.seq).slice(0,40).map(e=>({ref:'hub#'+e.seq,title:e.title,name:e.connectorName,source:e.source,preview:e.text.slice(0,140),happenedAt:e.occurredAt,receivedAt:e.receivedAt})),configured:this.configs.size>0,label:this.configs.size?'只读来源，启用后同步新资料':'邮件与飞书连接器尚未配置',items:[...this.registered.values()].map(source=>{
     const policy=this.policies.get(source.connectorId),last=this.statuses.get(source.connectorId),active=last?.revision===policy?.seq?last:null,installed=this.configs.has(source.connectorId)
-    return{id:source.connectorId,name:source.name,provider:source.provider,configured:installed,enabled:policy?.enabled??false,revision:policy?.seq??0,since:policy?.since??null,state:!installed?'unavailable':!policy?.enabled?'paused':active?.state??'waiting',error:active?.error??'',lastSyncAt:active?.lastSyncAt??null,nextAttemptAt:active?.nextAttemptAt??null,caughtUp:active?.caughtUp??false,records:[...this.records.values()].filter(e=>e.connectorId===source.connectorId&&!e.deleted&&!this.expired(e)).length,expiredRecords:[...this.records.values()].filter(e=>e.connectorId===source.connectorId&&!e.deleted&&this.expired(e)).length,coverage:source.provider==='graph-mail'?'收件箱新邮件及其增量修改':'所选会话新消息；较早消息的修改尚未自动同步'}
+    return{id:source.connectorId,name:source.name,provider:source.provider,configured:installed,enabled:policy?.enabled??false,revision:policy?.seq??0,since:policy?.since??null,state:!installed?'unavailable':!policy?.enabled?'paused':active?.state??'waiting',error:active?.error??'',lastSyncAt:active?.lastSyncAt??null,nextAttemptAt:active?.nextAttemptAt??null,caughtUp:active?.caughtUp??false,records:[...this.records.values()].filter(e=>e.connectorId===source.connectorId&&!e.deleted&&!this.expired(e)).length,expiredRecords:[...this.records.values()].filter(e=>e.connectorId===source.connectorId&&!e.deleted&&this.expired(e)).length,coverage:source.provider==='graph-mail'?'收件箱新邮件及其增量修改':source.provider==='gmail'?'收件箱新邮件及新增记录':source.provider==='qq-mail'?'收件箱新邮件（腾讯官方 MCP 只读）':source.provider==='imap-mail'?'收件箱新邮件（只读 IMAP）':'所选会话新消息；较早消息的修改尚未自动同步'}
   })}}
 }

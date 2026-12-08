@@ -285,6 +285,9 @@ export class ProjectStore {
         cwd: event.cwd,
         workspace: event.workspace ?? { mode: 'shared' },
         gitlab: event.gitlab ?? null,
+        // The owner's computers this project may use (id → { folderId }), and the one its new tasks run on (null: this machine).
+        computers: new Map(),
+        defaultComputer: null,
         nonce: event.nonce,
         members,
         configRevision: 0,
@@ -409,6 +412,8 @@ export class ProjectStore {
           modelSelection: null,
           heldAt: null,
           handoff: null,
+          // Which of the owner's computers it runs on (null: this machine; undefined: the project's default).
+          computer: event.computerId === undefined ? undefined : event.computerId,
         })
         project.threadOrder.push(event.threadId)
         break
@@ -521,6 +526,19 @@ export class ProjectStore {
         thread.handoff = { kind: 'switch', at: event.at, from: event.from ?? null, to: event.provider, facts: event.facts ?? null }
         break
       }
+      // 2026-12-02: the owner's own computers as places to run (computers.js).
+      case 'thread.computer': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined) thread.computer = typeof event.computerId === 'string' ? event.computerId : null
+        break
+      }
+      case 'project.computer':
+        if (event.use === false) project.computers.delete(event.computerId)
+        else project.computers.set(event.computerId, { folderId: typeof event.folderId === 'string' ? event.folderId : null })
+        break
+      case 'project.computer.default':
+        project.defaultComputer = typeof event.computerId === 'string' ? event.computerId : null
+        break
       // Files the task's own session pointed its tools at, first seen first; capped so a long task cannot grow the log.
       case 'thread.read': {
         const thread = project.threads.get(event.threadId)
@@ -534,6 +552,16 @@ export class ProjectStore {
       case 'thread.model': {
         const thread = project.threads.get(event.threadId)
         if (thread !== undefined) thread.modelSelection = event.modelSelection ?? null
+        break
+      }
+      case 'thread.runner_model': {
+        const thread = project.threads.get(event.threadId)
+        if (thread !== undefined && typeof event.runner === 'string') {
+          const next = { ...(thread.runnerModels ?? {}) }
+          if (typeof event.model === 'string' && event.model) next[event.runner] = event.model
+          else delete next[event.runner]
+          thread.runnerModels = next
+        }
         break
       }
       case 'thread.held': {
@@ -691,6 +719,11 @@ export class ProjectStore {
       case 'turn.failed': {
         // A failed wake, recorded separately so Mira can see it as an observation.
         project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: true, error: event.error })
+        break
+      }
+      case 'turn.cut': {
+        // Ended by its computer (paused, asleep, its program restarted), not by the work: it is taken up again.
+        project.turns.set(event.key, { at: event.at, silent: false, nudged: false, failed: false, cut: true, error: event.error })
         break
       }
       case 'memory.updated': {

@@ -19,6 +19,7 @@
   },
   "files": [
     "lib",
+    "computer",
     "cordis.patch.yml",
     "runtime-node.Dockerfile",
     "README.md"
@@ -45,6 +46,10 @@
   },
   "scripts": {
     "test": "node --experimental-sqlite --import ./test/setup.mjs --test test/*.test.mjs"
+  },
+  "dependencies": {
+    "@botiverse/oar": "0.131.0",
+    "zod": "4.6.7"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "~4.0.5",

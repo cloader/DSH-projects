@@ -94,6 +94,7 @@ function setup(t) {
   const actions = new Actions(store, driver)
   const tools = createTools({ defineTool: definition => definition, store, driver, actions })
   const external = new ExternalRuntime(ctx, store, driver, actions, tools, {
+    loadOar: async () => null,
     root: join(root, 'runtime'), timeoutMs: 20_000, inactivityMs: 10_000,
     // What this machine "has installed": Claude Code yes, Codex no.
     executables: { claude: process.execPath, codex: '/nonexistent/bin/codex' },

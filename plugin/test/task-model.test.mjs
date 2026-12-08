@@ -146,6 +146,11 @@ test('a wake shows the owner\'s own words: the last messages it counts, the page
   assert.equal(client.readWake('<mira-wake project="总管" reason="conversation" unread="2" request="evening">\n新动态 2 条：个人对话 1，整理请求 1。现在是 18 点。\n</mira-wake>').owner, 1)
   assert.equal(client.readWake('<mira-wake project="总管" reason="conversation" unread="2" request="evening">\n</mira-wake>').request, 'evening')
   assert.equal(client.readWake('<mira-wake project="试玩" reason="message" unread="3">\n- 线程「写简介」：2 条（用户）\n- 群聊：1 条（转达）\n</mira-wake>').owner, 2)
+  // 2026-11-23: a relay notice says who sent it in the owner's words, never 群聊 or 转达.
+  const relayed = client.readWake('<mira-wake project="试玩" reason="relay" unread="1">\n- 群聊：1 条（转达）\n</mira-wake>')
+  assert.deepEqual([relayed.title, relayed.detail], ['收到消息', '项目助理 传话'])
+  assert.equal(client.readWake('<mira-wake project="试玩" reason="relay" unread="1">\n- 线程「写简介」：1 条（转达）\n</mira-wake>').detail, '「写简介」 传话')
+  assert.equal(client.readWake('<mira-wake project="试玩" reason="message" unread="1">\n- 群聊：1 条（用户）\n</mira-wake>').detail, '项目对话 你的消息')
 })
 
 test('a wake names the owner\'s own messages by id, so the page shows exactly those words and never a guess', t => {

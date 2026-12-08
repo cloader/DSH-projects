@@ -75,6 +75,20 @@ test('a project is rewritten when it changed, at most every ten minutes; a failu
   assert.equal((await g.digest.tick()).forProject, 'p_a', 'after the wait the failed one is tried again')
 })
 
+test('a task the owner just accepted gets its paragraph rewritten without waiting out the ten minutes', async t => {
+  const f = setup(t)
+  assert.equal((await f.digest.tick()).forProject, 'p_a')
+  await f.digest.tick()
+  const p = f.projects.projects.get('p_a')
+  Object.assign(p.threads.get('t_x'), { state: 'done', resolved: true })
+  p.events.push({ seq: 4, type: 'thread.updated', threadId: 't_x', at: at(18, 20, 1) })
+  f.set(at(18, 20, 2))
+  assert.equal((await f.digest.tick())?.forProject, 'p_a', 'what waits on him changed: rewritten at once')
+  p.events.push({ seq: 5, type: 'message.posted', at: at(18, 20, 3), author: { kind: 'human' }, text: '好' })
+  f.set(at(18, 20, 4))
+  assert.equal(await f.digest.tick(), null, 'other moves still wait out the gap')
+})
+
 test('the board: moving projects with their paragraph and waiting rows, the rest quiet', async t => {
   const f = setup(t)
   await f.digest.tick()

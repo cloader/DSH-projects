@@ -10,7 +10,8 @@ import { isAbsolute, join } from 'node:path'
 import { CARD_ACTIONS, CARD_KINDS, COORDINATOR, MEMORY_SECTIONS, MIRA, PRIORITIES, THREAD_STATES, THREAD_INPUTS_MAX, dayKey, workerKey, EXECUTOR_ID, EXECUTOR_MEMBER } from './store.js'
 import { ThreadWorkspaces, repositoryAt, workspaceChanges } from './worktrees.js'
 import { ownerIcon } from './project-icons.js'
-import { RUNTIME_LABELS } from './external-runtime.js'
+import { EXTERNAL_PROVIDERS, RUNTIME_LABELS, runnerSlot } from './external-runtime.js'
+import { COMPUTER_PLATFORMS, HOST, placeOf } from './computers.js'
 import { normalizeGitlab } from './gitlab.js'
 import { normalizeMembers } from './members.js'
 
@@ -238,12 +239,16 @@ export class Actions {
    */
   setTaskRunner({ projectId, threadId, provider }) {
     const { project, thread, key, open } = this.ownedTask(projectId, threadId)
-    if (!Object.hasOwn(RUNTIME_LABELS, provider)) throw new Error('执行者只能是 dsh、claude 或 codex')
+    if (!Object.hasOwn(RUNTIME_LABELS, provider)) throw new Error('执行者只能是 DSH，或这台机器上装了的 Claude Code、Codex、Kimi Code 这类编程助手')
     const from = this.runnerOf(project, key)
     if (provider === from) return { ok: true, unchanged: true, runner: from }
     if (provider !== 'dsh') {
       if (!this.driver.external) throw new Error('当前环境未开启外部执行')
-      if (!this.driver.external.available()[provider]) throw new Error(`这台机器没装 ${RUNTIME_LABELS[provider]}`)
+      const place = placeOf(project, key)
+      if (place !== null) {
+        const record = this.driver.computers?.get(place)
+        if (!this.driver.computers?.info(place)?.executors[provider]) throw new Error(`「${record?.name ?? '那台电脑'}」上没有 ${RUNTIME_LABELS[provider]}`)
+      } else if (!this.driver.external.available()[provider]) throw new Error(`这台机器没装 ${RUNTIME_LABELS[provider]}`)
     }
     // The incoming executor is told what happened since it last had this task; one that never had it, since the task began.
     const last = project.events.findLast(e => e.type === 'thread.runner' && e.threadId === threadId && e.from === provider)
@@ -279,6 +284,111 @@ export class Actions {
     if (before?.provider === selection?.provider && before?.model === selection?.model) return { ok: true, unchanged: true, modelSelection: before }
     this.store.append(projectId, { type: 'thread.model', threadId, modelSelection: selection, by: { kind: 'human', id: 'owner' } })
     return { ok: true, modelSelection: selection }
+  }
+
+  /**
+   * Pick the model one task's outside runner uses, from that runner's menu; `model: "default"` goes back to the configured
+   * one. Kept per runner, so switching runners keeps each one's pick. No wake: the runner's next round opens on it.
+   */
+  setTaskRunnerModel({ projectId, threadId, runner, model }) {
+    const { project, thread, key } = this.ownedTask(projectId, threadId)
+    if (!EXTERNAL_PROVIDERS.includes(runner)) throw new Error('这里只给外部执行者选模型')
+    // The same runner on another computer is another installation with its own models, so its pick is kept apart.
+    const place = placeOf(project, key), slot = runnerSlot(runner, place)
+    let value = null
+    if (model !== 'default') {
+      const menu = this.driver.external?.modelMenu?.(runner, place)
+      if (typeof model !== 'string' || !menu?.choices.some(choice => choice.id === model)) throw new Error(`${RUNTIME_LABELS[runner]} 没有这个模型：${model}`)
+      value = model
+    }
+    if ((thread.runnerModels?.[slot] ?? null) === value) return { ok: true, unchanged: true, runner, model: value }
+    this.store.append(projectId, { type: 'thread.runner_model', threadId, runner: slot, model: value, by: { kind: 'human', id: 'owner' } })
+    // A switch of executor was just made and has not gone out yet: give the owner time for this choice too.
+    this.driver.settle?.(projectId, key)
+    return { ok: true, runner, model: value }
+  }
+
+  // ------------------------------------------------------------- v4 computers: where a task runs (computers.js)
+
+  computersOnly() {
+    if (!this.driver.computers) throw new Error('当前环境没有开启电脑')
+    return this.driver.computers
+  }
+
+  /**
+   * Which computer one task runs on: null is this machine. No wake: its next round goes there. A task that was waiting for
+   * another computer is looked at again.
+   */
+  setTaskComputer({ projectId, threadId, computerId }) {
+    const { project, thread, key } = this.ownedTask(projectId, threadId), computers = this.computersOnly()
+    const next = typeof computerId === 'string' && computerId ? computers.owned(computerId).id : null
+    if (thread.computer !== undefined && thread.computer === next) return { ok: true, unchanged: true, computerId: next }
+    const from = placeOf(project, key)
+    this.store.append(projectId, { type: 'thread.computer', threadId, computerId: next, from, by: { kind: 'human', id: 'owner' } })
+    if (this.store.unread(project, key).length) this.driver.schedule(projectId, key, 'handoff')
+    return { ok: true, computerId: next }
+  }
+
+  /** Whether a project may use a computer, and which of that computer's folders it works in (null: its own folder there). */
+  setProjectComputer({ projectId, computerId, use, folderId }) {
+    const project = this.store.get(projectId), computers = this.computersOnly()
+    if (project.hub) throw new Error('没有这个项目')
+    const record = computers.owned(computerId)
+    if (use === false) {
+      if (project.defaultComputer === computerId) this.store.append(projectId, { type: 'project.computer.default', computerId: null, by: { kind: 'human', id: 'owner' } })
+      if (project.computers.has(computerId)) this.store.append(projectId, { type: 'project.computer', computerId, use: false, by: { kind: 'human', id: 'owner' } })
+      return { ok: true }
+    }
+    const folder = typeof folderId === 'string' && folderId ? folderId : null
+    if (folder !== null && !computers.info(computerId)?.folders.some(f => f.id === folder)) throw new Error(`「${record.name}」上没有这个文件夹`)
+    const before = project.computers.get(computerId)
+    if (before && before.folderId === folder) return { ok: true, unchanged: true }
+    this.store.append(projectId, { type: 'project.computer', computerId, use: true, folderId: folder, by: { kind: 'human', id: 'owner' } })
+    return { ok: true }
+  }
+
+  /** The computer a project's new tasks run on; null is this machine. Choosing one also opens it to the project. */
+  setProjectDefaultComputer({ projectId, computerId }) {
+    const project = this.store.get(projectId), computers = this.computersOnly()
+    if (project.hub) throw new Error('没有这个项目')
+    const next = typeof computerId === 'string' && computerId ? computers.owned(computerId).id : null
+    if (next !== null && !project.computers.has(next)) this.setProjectComputer({ projectId, computerId: next, use: true })
+    if ((project.defaultComputer ?? null) !== next) this.store.append(projectId, { type: 'project.computer.default', computerId: next, by: { kind: 'human', id: 'owner' } })
+    return { ok: true, computerId: next }
+  }
+
+  /**
+   * The computer an assistant asked a new task to run on. It needs a mark from the owner: the project is opened to that
+   * computer, or one of the owner's own cited messages names it. A name in anyone else's text is not one.
+   */
+  computerFor(project, ref, cited) {
+    const computers = this.computersOnly(), record = computers.find(ref)
+    if (record === undefined) {
+      const names = computers.view().map(c => c.name)
+      throw new Error(names.length ? `没有这台电脑：${ref}；可选：${names.join('、')}` : '他还没有接上任何电脑：页面「助理设置 → 电脑」里可以添加')
+    }
+    const kind = (COMPUTER_PLATFORMS[record.platform] ?? '').toLowerCase(), only = computers.view().length === 1
+    const named = cited.map(id => project.messages.get(id)).some(m => {
+      if (m?.author?.kind !== 'human') return false
+      const said = String(m.text ?? '').toLowerCase()
+      return said.includes(record.name.toLowerCase()) || (kind && said.includes(kind)) || (only && said.includes('电脑'))
+    })
+    if (!named && !project.computers.has(record.id) && computers.here()?.computer?.id !== record.id) throw new Error(`他没有在引用的原话里点名「${record.name}」，现在也没在用它，这个项目也没有打开它。把他点名这台电脑的那句原话放进 cite_message_ids；没有这句话就不要派到他的电脑上，照常开任务。`)
+    return record.id
+  }
+
+  /** An assistant puts a task on one of the owner's computers, or back on this machine. It is told, and its next round runs there. */
+  moveTask(project, { threadId, computer, by }) {
+    const thread = project.threads.get(threadId), computers = this.computersOnly()
+    if (thread === undefined) throw new Error('没有这个任务')
+    if (thread.resolved || thread.state === 'done') throw new Error('这个任务已经结束了，换不了地方。要接着做就新开一个任务')
+    const key = workerKey(threadId), from = placeOf(project, key), record = computers.find(computer)
+    if (record === undefined) throw new Error(`没有这台电脑：${computer ?? ''}；可选：${[...computers.view().map(c => c.name), ...(computers.host ? [computers.host.name] : [])].join('、')}`)
+    if (!computers.allows(project, record.id)) throw new Error(`这个项目没有打开「${record.name}」。要用，请他在项目设置的「电脑」里打开`)
+    const next = record.id === HOST ? null : record.id
+    if (next === from) return { unchanged: true, name: record.name, computerId: next }
+    this.commit(project.id, { type: 'thread.computer', threadId, computerId: next, from, by: { kind: 'assistant', id: by }, to: [key] }, 'computer')
+    return { name: record.name, computerId: next }
   }
 
   /**
@@ -395,6 +505,20 @@ export class Actions {
       type: 'message.posted', messageId: this.store.newMessageId(), threadId: null,
       author: { kind: 'assistant', id: COORDINATOR }, trust: 'relay', text: content,
       mentions: this.store.mentions(project, content), to: [], native: true,
+    }, 'message')
+    return { messageId: event.messageId }
+  }
+
+  /**
+   * The executor answered in its own task conversation, which is what the owner reads there. The task records it like a
+   * posted message, so other tasks (read_thread), memory and search see it; it is already shown, so nobody is woken.
+   */
+  mirrorWorkerText({ projectId, threadId, text: body }) {
+    const project = this.store.get(projectId)
+    if (!project?.threads.has(threadId)) return null
+    const event = this.commit(projectId, {
+      type: 'message.posted', messageId: this.store.newMessageId(), threadId,
+      author: this.author(project, 'w:' + threadId), trust: 'relay', text: text(body, '消息'), mentions: [], to: [], native: true,
     }, 'message')
     return { messageId: event.messageId }
   }
@@ -574,7 +698,7 @@ export class Actions {
     this.store.append(project.id, { type: 'reaction.added', messageId, emoji: text(emoji, 'emoji', 16), by: this.author(project, key) })
   }
 
-  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id }) {
+  openThread(project, { title, brief, note, assignee, priority, cite_message_ids, related_thread_id, computer }) {
     title = plain(title); brief = plain(brief); note = plain(note)
     if (related_thread_id !== undefined && !project.threads.has(related_thread_id)) throw new Error('来源线程必须属于当前项目')
     // An executor named on purpose (an older task's, or one the owner set up) still takes the task; otherwise the project's.
@@ -592,6 +716,7 @@ export class Actions {
     const threadId = this.store.newThreadId()
     const cardMessageId = this.store.newMessageId()
     const cited = this.cites(project, cite_message_ids)
+    const place = typeof computer === 'string' && computer.trim() !== '' ? this.computerFor(project, computer, cited) : undefined
     // r23 (cloud-run-20 #7 「@工程师 @工程师 接口这活是你的…」): the chat line already opens with the assignee's @; a note that
     // repeats it (or the id) loses that prefix once.
     const cleanNote = typeof note === 'string'
@@ -603,6 +728,7 @@ export class Actions {
       assignee: member.id, priority: level, openedBy: { kind: 'assistant', id: 'coordinator' }, cited, cardMessageId,
       repository: project.repository ?? null, repositoryBound: true,
       ...(related_thread_id ? { relatedThreadId: related_thread_id } : {}),
+      ...(place !== undefined ? { computerId: place } : {}),
       to: [workerKey(threadId)],
     }, 'spawn')
     this.store.append(project.id, {
@@ -611,7 +737,7 @@ export class Actions {
       text: named ? (cleanNote ? `@${member.name} ${cleanNote}` : `开了线程，交给 @${member.name}。`) : (cleanNote || '开了任务。'),
       mentions: named ? [member.id] : [], card: { kind: 'thread', threadId }, to: [],
     })
-    return { threadId, assignee: member.name }
+    return { threadId, assignee: member.name, ...(place !== undefined ? { computer: this.driver.computers.get(place)?.name } : {}) }
   }
 
   updateCard(project, key, args) {
@@ -746,7 +872,9 @@ export class Actions {
       label: text(option?.label, 'options.label', 40),
       consequence: typeof option?.consequence === 'string' ? option.consequence.slice(0, 200) : '',
     }))
-    const best = Number.isInteger(recommended) && recommended >= 0 && recommended < clean.length ? recommended : 0
+    // Owner 2026-12-01: no recommendation given means none. Defaulting to the first option made the card say 「推荐」
+    // on an option nobody recommended: code must not make up what the model did not say.
+    const best = Number.isInteger(recommended) && recommended >= 0 && recommended < clean.length ? recommended : null
     const decisionId = this.store.newDecisionId()
     const author = this.author(project, key)
     const messageId = this.store.newMessageId()

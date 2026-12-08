@@ -17,12 +17,15 @@ import { randomUUID } from 'node:crypto'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { COORDINATOR, MIRA, workerKey } from './store.js'
-import { continuityNotice, NUDGE, rolePrompt, UNANSWERED, wakeText } from './protocol.js'
+import { continuityNotice, DELIVERED, NUDGE, rolePrompt, steerText, UNANSWERED, wakeText } from './protocol.js'
 import { ThreadWorkspaces } from './worktrees.js'
 import { RETURN_NOTICE } from './external-runtime.js'
 import { defaultFolder, folderName } from './folders.js'
+import { cutNotice, placeOf } from './computers.js'
 
 const DEBOUNCE_MS = 250
+/** A change of executor goes out after a moment, so the model or computer picked right after it counts from the first round. */
+const HANDOFF_MS = 5_000
 const MAX_ROUNDS = 6
 const CHILDREN_TTL_MS = 8_000
 
@@ -37,7 +40,7 @@ export class Driver {
   constructor(ctx, store, makeMessage, text = {}) {
     this.ctx = ctx
     /** Prompt builders; the hub driver passes its own (see hub.js). */
-    this.text = { rolePrompt, wakeText, continuityNotice, nudge: NUDGE, unanswered: UNANSWERED, ...text }
+    this.text = { rolePrompt, wakeText, continuityNotice, steerText, nudge: NUDGE, unanswered: UNANSWERED, delivered: DELIVERED, ...text }
     this.store = store
     this.workspaces = new ThreadWorkspaces(store)
     this.makeMessage = makeMessage
@@ -53,6 +56,7 @@ export class Driver {
     /** session id → { provider, model } the session last sent a request with */
     this.models = new Map()
     this.installModelSelection = text.installModelSelection
+    this.handoffMs = text.handoffMs ?? HANDOFF_MS
     /** Replacement sessions made by opening the project conversation; their first wake still carries the continuity notice. */
     this.pendingContinuity = new Set()
   }
@@ -96,6 +100,7 @@ export class Driver {
       this.slots.set(id, slot)
     }
     slot.reason = reason
+    slot.settleUntil = reason === 'handoff' ? Date.now() + this.handoffMs : 0
     if (slot.running) {
       slot.again = true
       return
@@ -107,8 +112,25 @@ export class Driver {
       this.ctx.agents.withoutInitiator(() => this.run(projectId, key, slot)).catch((error) => {
         this.ctx.logger.warn(`mira-projects: wake for ${key} failed`, error)
       })
-    }, DEBOUNCE_MS))
+    }, reason === 'handoff' ? this.handoffMs : DEBOUNCE_MS))
     this.store.touch()
+  }
+
+  /** The owner is still choosing (a model, a computer) for a switch that has not gone out: wait a moment longer. */
+  settle(projectId, key) {
+    const slot = this.slots.get(`${projectId}|${key}`)
+    if (slot && slot.timer !== null && !slot.running && slot.settleUntil > Date.now()) this.schedule(projectId, key, 'handoff')
+  }
+
+  /** A computer can take work again: whatever waited for it is looked at. */
+  computerReady(computerId) {
+    for (const project of this.store.projects.values()) {
+      if (project.hub) continue
+      for (const thread of project.threads.values()) {
+        const key = workerKey(thread.id)
+        if (placeOf(project, key) === computerId && this.store.unread(project, key).length) this.schedule(project.id, key, 'computer')
+      }
+    }
   }
 
   /** v4: the project assistant answered in text in its own conversation, so the woken turn needs no nudge. */
@@ -144,7 +166,8 @@ export class Driver {
           // A task's own pick wins over its member's.
           const own = key.startsWith('w:') ? now?.threads.get(key.slice(2))?.modelSelection : undefined
           const configured = own ?? now?.members.find(m => m.id === driver.assigneeOf(now, key))?.modelSelection
-          return configured ? { provider: configured.provider, model: configured.model } : undefined
+          // The reasoning level goes along: the override drops the conversation's own level, so it must carry the configured one.
+          return configured ? { provider: configured.provider, model: configured.model, ...(typeof configured.reasoningEffort === 'string' && configured.reasoningEffort ? { reasoningEffort: configured.reasoningEffort } : {}) } : undefined
         },
       }
       this.installModelSelection({ on: (event, listener, options) => agent.ctx.on(event, listener, { ...options, prepend: true }) }, selection)
@@ -171,6 +194,33 @@ export class Driver {
   }
 
   // ---------------------------------------------------------------- models
+
+  /**
+   * Owner 2026-12-01: a model picked in a conversation's own model menu (DSH writes it into the conversation as
+   * model/selection, and only for such a pick) becomes that task's model, or that assistant's. The configured model
+   * overrides the conversation's own pick on every request, so without this the menu showed the new model while the
+   * requests kept going to the configured one. The reasoning level picked with it is kept too. Returns whether it was recorded.
+   */
+  adoptSessionPick(sessionId, pick) {
+    if (!pick || typeof pick.provider !== 'string' || typeof pick.model !== 'string' || !pick.provider || !pick.model) return false
+    const binding = this.store.bySession(sessionId)
+    const project = binding === undefined ? undefined : this.store.get(binding.projectId)
+    if (project === undefined) return false
+    const selection = { provider: pick.provider, model: pick.model, ...(typeof pick.reasoningEffort === 'string' && pick.reasoningEffort ? { reasoningEffort: pick.reasoningEffort } : {}) }
+    const same = current => current?.provider === selection.provider && current?.model === selection.model && (current?.reasoningEffort ?? null) === (selection.reasoningEffort ?? null)
+    const by = { kind: 'human', id: 'owner' }
+    if (binding.key.startsWith('w:')) {
+      const thread = project.threads.get(binding.key.slice(2))
+      if (thread === undefined || same(thread.modelSelection)) return false
+      this.store.append(project.id, { type: 'thread.model', threadId: thread.id, modelSelection: selection, by, via: 'model-menu' })
+      return true
+    }
+    const memberId = this.assigneeOf(project, binding.key)
+    const member = project.members.find(m => m.id === memberId)
+    if (member === undefined || same(member.modelSelection)) return false
+    this.store.append(project.id, { type: 'member.model', memberId, modelSelection: selection, by, via: 'model-menu' })
+    return true
+  }
 
   /**
    * Remember which model a project session runs on, for the avatars. DSH has no
@@ -403,9 +453,12 @@ export class Driver {
         // v4 harness: the owner is driving this task. Nothing is dispatched to an executor, and what arrives stays
         // unread, until the owner hands it back (which wakes this key again).
         if (key.startsWith('w:') && project.threads?.get(key.slice(2))?.heldAt) break
+        // It runs on one of the owner's computers, and that one cannot take work now: what arrives stays unread until it can.
+        if (this.computers?.waiting(project, key)) break
         let unread = this.store.unread(project, key)
         let newest = unread.at(-1)?.seq ?? 0
         if (unread.length === 0 || newest <= slot.wokenThrough) break
+        const before = slot.wokenThrough
         if (this.external?.handles(project, key)) {
           // The task's DSH session may still be finishing a turn from before the switch (or one the owner typed into
           // it). Two executors never work on one task at once: wait, then look at everything again.
@@ -417,10 +470,12 @@ export class Driver {
             continue
           }
           slot.wokenThrough = newest
+          slot.undo = () => { slot.wokenThrough = before }
           const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key))
           const { binding, turn, unanswered } = await this.external.run({ project, key, unread, reason: slot.reason, notice: false, addressed })
           if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
           this.store.append(projectId, { type: 'turn.ended', key, sessionId: binding.sessionId, silent: !turn.platform, nudged: false, ...(unanswered ? { unanswered: true } : {}) })
+          slot.lost = 0
           continue
         }
         await this.devices?.assertStopped(projectId, key)
@@ -441,7 +496,8 @@ export class Driver {
         const addressed = unread.some(e => e.type === 'message.posted' && e.author?.kind === 'human' && Array.isArray(e.to) && e.to.includes(key)) || this.text.addressed?.(unread) === true
         this.turns.set(agent.id, turn)
         const notice = this.pendingContinuity.delete(agent.id) || continuity
-        const text = this.text.wakeText(project, key, unread, slot.reason, returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '')
+        const where = this.computers?.note(project, key) ?? ''
+        const text = this.text.wakeText(project, key, unread, slot.reason, [returning ? RETURN_NOTICE : notice ? this.text.continuityNotice(project, key) : '', where, cutNotice(project, key)].filter(Boolean).join('\n\n'))
         try {
           agent.followup(this.makeMessage([{ type: 'text', text }]))
           await this.ctx.sessions.flush(agent.session)
@@ -452,16 +508,25 @@ export class Driver {
             nudged = true
             agent.followup(this.makeMessage([{ type: 'text', text: this.text.nudge }]))
             await agent.whenIdle()
-          } else if (addressed && !turn.replied && !this.stopped) {
+          } else if ((addressed || turn.published) && !turn.replied && !this.stopped) {
             // bug 19 (cloud-run-10 R6): 「@Mira 帮我记一句」 got a memory_write and no reply, so the owner saw nothing.
             // One follow-up asks for a line (or an explicit no_reply); the turn is recorded as unanswered either way.
             unanswered = true
             nudged = true
-            agent.followup(this.makeMessage([{ type: 'text', text: this.text.unanswered }]))
+            agent.followup(this.makeMessage([{ type: 'text', text: addressed ? this.text.unanswered : this.text.delivered }]))
             await agent.whenIdle()
           }
           await this.devices?.assertStopped(projectId, key)
+          // Its computer went away in the middle: what it was asked stays unread and is taken up again when that one is back.
+          if (turn.away && (slot.lost = (slot.lost ?? 0) + 1) <= 5) {
+            this.store.append(projectId, { type: 'turn.cut', key, error: turn.away })
+            slot.wokenThrough = before;slot.again = true;slot.reason = 'computer'
+            break
+          }
+          slot.lost = 0
           if (turn.readThrough > 0) this.store.append(projectId, { type: 'inbox.acked', key, cursor: turn.readThrough })
+          // Words handed to this round in the middle, which it ended without answering: let them wake it properly.
+          if (turn.steered && !turn.replied && turn.steeredFrom !== undefined) slot.wokenThrough = turn.steeredFrom
           this.store.append(projectId, { type: 'turn.ended', key, sessionId: agent.id, silent: !turn.platform, nudged, ...(unanswered ? { unanswered: true } : {}) })
         } finally {
           this.turns.delete(agent.id)
@@ -469,9 +534,13 @@ export class Driver {
       }
     } catch (error) {
       this.ctx.logger.warn(`mira-projects: delivering to ${key} failed`, error)
+      // Cut off by the computer (paused, out of reach, its program restarted), not by the work: the same items are taken up
+      // again, at once if it can take work, else when it comes back (computerReady). Not for ever.
+      const cut = Boolean(error?.lost) && (slot.lost = (slot.lost ?? 0) + 1) <= 5
       try {
-        this.store.append(projectId, { type: 'turn.failed', key, error: String(error?.message ?? error) })
+        this.store.append(projectId, { type: cut ? 'turn.cut' : 'turn.failed', key, error: String(error?.message ?? error) })
       } catch { /* the project may be gone */ }
+      if (cut) { slot.undo?.(); slot.again = true; slot.reason = 'computer' }
     } finally {
       slot.running = false
       this.store.touch()
@@ -479,9 +548,34 @@ export class Driver {
     }
   }
 
-  /** Wake every recipient of a committed event. */
+  /** Wake every recipient of a committed event; one already at work hears the owner at once (steerIn). */
   deliver(event, reason) {
-    for (const key of event.to ?? []) this.schedule(event.projectId, key, reason)
+    for (const key of event.to ?? []) {
+      this.steerIn(event.projectId, key, event)
+      this.schedule(event.projectId, key, reason)
+    }
+  }
+
+  /**
+   * The owner spoke to someone who is in the middle of a round: hand the words to that round instead of letting them
+   * wait for it to end. Only DSH's own sessions can be spoken to mid-round; a round carried out elsewhere still waits.
+   */
+  steerIn(projectId, key, event) {
+    if (event?.type !== 'message.posted' || event.author?.kind !== 'human' || !Number.isSafeInteger(event.seq)) return false
+    const project = this.store.projects?.get(projectId), binding = project?.sessions.get(key)
+    if (!project || !binding || (binding.runtime ?? 'dsh') !== 'dsh') return false
+    const agent = this.ctx.agents.get(binding.sessionId)
+    if (agent?.status !== 'running') return false
+    const turn = this.turns.get(agent.id)
+    if (turn === undefined || turn.key !== key) return false
+    try { agent.followup(this.makeMessage([{ type: 'text', text: this.text.steerText(project, key, event) }])) }
+    catch (error) { this.ctx.logger.warn(`mira-projects: could not hand ${key} the owner's words mid-round`, error); return false }
+    turn.steered = Math.max(turn.steered ?? 0, event.seq)
+    const slot = this.slots.get(`${projectId}|${key}`)
+    // That round now carries these words: no second round for them, unless it ends without answering him.
+    if (slot) { turn.steeredFrom ??= slot.wokenThrough; slot.wokenThrough = Math.max(slot.wokenThrough, event.seq) }
+    this.store.touch()
+    return true
   }
 
   // ---------------------------------------------------------------- sub-agents

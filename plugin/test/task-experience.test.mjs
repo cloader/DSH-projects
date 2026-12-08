@@ -93,10 +93,13 @@ test('session history retains replaced sessions and removes duplicate bindings',
 
 test('continuity tells each role to use only its available reading tools', () => {
   const project = { threads: new Map([['t_one', thread()]]) }
+  // 2026-11-23: the project assistant and executors read project memory too; only executors read the project chat.
   for (const key of [COORDINATOR, 'w:t_one']) {
-    assert.doesNotMatch(continuityNotice(project, key), /memory_read/)
+    assert.match(continuityNotice(project, key), /memory_read/)
     assert.match(continuityNotice(project, key), /inbox_read/)
   }
+  assert.match(continuityNotice(project, 'w:t_one'), /read_project_chat/)
+  assert.doesNotMatch(continuityNotice(project, COORDINATOR), /read_project_chat/)
   assert.match(continuityNotice(project, MIRA), /memory_read/)
 })
 

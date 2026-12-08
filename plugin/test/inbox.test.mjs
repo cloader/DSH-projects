@@ -90,12 +90,15 @@ test('the suggested lines above the composer offer each line once, also when one
   const waiting = [
     // The shape useWaiting gives: a delivery says 「已交付，待验收」. This test once fed 「交付，待验收」, which the page
     // never produces, so the acceptance line it checked never appeared for real (release gate G06, 2026-11-16).
-    { title: '写媒体问答', kind: 'decision', decision: { id: 'd1' }, ask: '问答用哪种口径？' },
-    { title: '写媒体问答', kind: 'decision', decision: { id: 'd2' }, ask: '价格要不要写？' },
+    { title: '写媒体问答', kind: 'decision', decision: { id: 'd1', recommended: 0 }, ask: '问答用哪种口径？' },
+    { title: '写媒体问答', kind: 'decision', decision: { id: 'd2', recommended: 1 }, ask: '价格要不要写？' },
     { title: '做邀请函', kind: 'review', ask: '已交付，待验收' },
   ]
   same(client.suggestionsFor(waiting, new Set()), ['「写媒体问答」按推荐的回复', '帮我把「做邀请函」验收了', '今天做了什么'])
   same(client.suggestionsFor(waiting, new Set(['今天做了什么'])), ['「写媒体问答」按推荐的回复', '帮我把「做邀请函」验收了'], 'a line already said is not offered again')
+  // Owner 2026-12-01: a card nobody recommended an option on gets no 「按推荐的回复」 line: there is nothing to follow.
+  const unrecommended = [{ title: '定上线模型', kind: 'decision', decision: { id: 'd3', recommended: null }, ask: '用哪个模型？' }]
+  same(client.suggestionsFor(unrecommended, new Set()), ['今天做了什么'])
 })
 
 test('the @ menu does not show a data path under a conversation that works in the plugin\'s own storage', () => {

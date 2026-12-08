@@ -1,5 +1,6 @@
 /** Read-only HTTP adapters. Provider continuation URLs are private state, never evidence. */
 import { createHash } from 'node:crypto'
+import { imapConnectorPage } from './connector-imap.js'
 export const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
 export function problem(code, message, retryMs) { const e = Error(message);e.code = code;e.retryMs = retryMs;return e }
 const validTime = value => { const t = typeof value === 'number' ? value : Date.parse(value);if (!Number.isSafeInteger(t) || t < 1 || t > 8640000000000000) throw problem('PROVIDER_DATA','来源时间无效');return t }
@@ -39,11 +40,14 @@ function larkText(value) {
   }
   walk(value);return parts.join('\n').slice(0,20001).toWellFormed()
 }
-function sourceRecord(config, {id,title,text,occurredAt,deleted=false,truncated=false,context=''}) {
+export function sourceRecordFor(config, {id,title,text,occurredAt,deleted=false,truncated=false,context=''}) {
   return { externalId:externalId(id), title:plain(title,300), text:plain(text), occurredAt:validTime(occurredAt), deleted:deleted===true, truncated:truncated===true,
-    source:config.provider==='graph-mail'?'email':'lark', context:plain(context,500), ...(config.provider==='feishu-chat'?{upstreamRef:'lark:'+id}:{}), trust:'external' }
+    source:config.provider==='feishu-chat'?'lark':'email', context:plain(context,500), ...(config.provider==='feishu-chat'?{upstreamRef:'lark:'+id}:{}), trust:'external' }
 }
-export async function connectorPage(config, { cursor, since, now, token, fetch:fetcher=fetch, signal }) {
+export async function connectorPage(config, { cursor, since, now, token, fetch:fetcher=fetch, signal, tlsConnect }) {
+  if (config.provider === 'imap-mail') return imapConnectorPage(config, { cursor, since, now, token, tlsConnect })
+  if (config.provider === 'gmail') return gmailPage(config, { cursor, since, now, token, fetcher, signal })
+  if (config.provider === 'qq-mail') return qqMailPage(config, { cursor, since, now, token, fetcher, signal })
   const request = url => jsonRequest(url,{token,fetcher,signal,now,headers:config.provider==='graph-mail'?{Prefer:'outlook.body-content-type="text"'}:{}})
   if (config.provider==='graph-mail') {
     const me = await request(config.origin+'/v1.0/me?$select=id')
@@ -55,10 +59,10 @@ export async function connectorPage(config, { cursor, since, now, token, fetch:f
     const url=providerURL(config,page['@odata.nextLink']||page['@odata.deltaLink'],endpoint)
     if(page['@odata.nextLink']&&url===cursor?.url)throw problem('PROVIDER_DATA','邮件分页游标没有前进')
     const records=page.value.map(m=>{
-      if(m['@removed'])return sourceRecord(config,{id:m.id,title:'已删除的邮件',text:'',occurredAt:now,deleted:true})
+      if(m['@removed'])return sourceRecordFor(config,{id:m.id,title:'已删除的邮件',text:'',occurredAt:now,deleted:true})
       if(m.body?.contentType?.toLowerCase()!=='text')throw problem('PROVIDER_DATA','邮箱未返回纯文本正文，未推进游标')
       const name=m.from?.emailAddress?.name || m.from?.emailAddress?.address || '未知发件人',body=plain(m.body.content,20001)
-      return sourceRecord(config,{id:m.id,title:plain(m.subject||'无主题',300),text:body,occurredAt:validTime(m.receivedDateTime),truncated:body.length>20000,context:'发件人：'+plain(name,200)})
+      return sourceRecordFor(config,{id:m.id,title:plain(m.subject||'无主题',300),text:body,occurredAt:validTime(m.receivedDateTime),truncated:body.length>20000,context:'发件人：'+plain(name,200)})
     })
     return {records,cursor:{url},caughtUp:Boolean(page['@odata.deltaLink'])}
   }
@@ -76,8 +80,161 @@ export async function connectorPage(config, { cursor, since, now, token, fetch:f
       else text='['+plain(m.msg_type||'未知',80)+'消息；此类型正文尚未读取]'
       truncated=text.length>20000
     }
-    return sourceRecord(config,{id:m.message_id,title:'飞书消息',text,occurredAt:validTime(Number(m.create_time)),deleted:m.deleted===true,truncated,context:'会话：'+config.chatId+' · 发件人：'+plain(m.sender?.id||'未知',200)})
+    return sourceRecordFor(config,{id:m.message_id,title:'飞书消息',text,occurredAt:validTime(Number(m.create_time)),deleted:m.deleted===true,truncated,context:'会话：'+config.chatId+' · 发件人：'+plain(m.sender?.id||'未知',200)})
   })
   const more=page.data.has_more, next=more?{windowStart,windowEnd,pageToken:page.data.page_token}:{windowStart:Math.max(since,windowEnd-300000)}
   return {records,cursor:next,caughtUp:!more}
+}
+
+function stripHtml(html) {
+  return String(html ?? '')
+    .replace(/<(script|style)\b[\s\S]*?<\/\1>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n').replace(/<\/(p|div|tr|li|h[1-6])>/gi, '\n')
+    .replace(/<[^>]+>/g, '')
+    .replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/&lt;/gi, '<').replace(/&gt;/gi, '>').replace(/&quot;/gi, '"').replace(/&#39;/g, "'")
+    .replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim()
+}
+const base64url = value => Buffer.from(String(value ?? '').replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8')
+function gmailBody(part) {
+  if (!part || typeof part !== 'object') return ''
+  if (part.mimeType === 'text/plain' && part.body?.data) return base64url(part.body.data)
+  for (const child of part.parts ?? []) { const text = gmailBody(child);if (text) return text }
+  if (part.mimeType === 'text/html' && part.body?.data) return stripHtml(base64url(part.body.data))
+  return part.body?.data ? base64url(part.body.data) : ''
+}
+
+async function gmailPage(config, { cursor, since, now, token, fetcher, signal }) {
+  const request = (path, params) => {
+    const url = new URL(config.origin + path)
+    for (const [k, v] of Object.entries(params ?? {})) if (v !== undefined && v !== null && v !== '') url.searchParams.set(k, String(v))
+    return jsonRequest(url.href, { token, fetcher, signal, now })
+  }
+  const profile = await request('/gmail/v1/users/me/profile')
+  if (String(profile?.emailAddress ?? '').toLowerCase() !== config.accountId.toLowerCase()) throw problem('AUTHENTICATION_REQUIRED', '来源凭据与所选邮箱身份不符')
+  const mode = cursor?.pageToken ? cursor.mode : cursor?.historyId ? 'history' : 'list'
+  let page
+  if (mode === 'history') {
+    try { page = await request('/gmail/v1/users/me/history', { startHistoryId: cursor.historyId, historyTypes: 'messageAdded', labelId: 'INBOX', maxResults: 50, pageToken: cursor?.pageToken }) }
+    catch (error) { if (/404/.test(error.message)) throw problem('CURSOR_EXPIRED', '邮件增量记录已过期');throw error }
+  } else {
+    page = await request('/gmail/v1/users/me/messages', { labelIds: 'INBOX', q: 'after:' + Math.floor(since / 1000), maxResults: 50, pageToken: cursor?.pageToken })
+  }
+  const ids = [...new Set(mode === 'history'
+    ? (page.history ?? []).flatMap(h => (h.messagesAdded ?? []).map(x => x?.message?.id)).filter(Boolean)
+    : (page.messages ?? []).map(m => m?.id).filter(Boolean))].slice(0, 50)
+  const records = []
+  for (const id of ids) {
+    const m = await request('/gmail/v1/users/me/messages/' + encodeURIComponent(id), { format: 'full' })
+    const headers = Object.fromEntries((m.payload?.headers ?? []).map(h => [String(h.name).toLowerCase(), h.value]))
+    const occurredAt = validTime(Number(m.internalDate))
+    const text = plain(gmailBody(m.payload) || m.snippet || '', 20001)
+    records.push(sourceRecordFor(config, { id: m.id, title: plain(headers.subject || '无主题', 300), text, occurredAt, truncated: text.length > 20000, context: '发件人：' + plain(headers.from || '未知发件人', 200) }))
+  }
+  const historyId = String(page.historyId ?? cursor?.historyId ?? profile.historyId ?? '')
+  const next = page.nextPageToken ? { mode, historyId, pageToken: String(page.nextPageToken) } : { historyId }
+  return { records: records.filter(r => r.occurredAt >= since), cursor: next, caughtUp: !page.nextPageToken }
+}
+
+function qqUnwrap(value) {
+  let node = value
+  const parse = text => { try { return JSON.parse(text) } catch { return text } }
+  for (let depth = 0; depth < 8; depth++) {
+    if (!node || typeof node !== 'object' || Array.isArray(node)) return node ?? {}
+    if (node.aliases !== undefined || node.messages !== undefined || node.message_id !== undefined || node.subject !== undefined) return node
+    if (node.data === undefined) return node
+    node = typeof node.data === 'string' ? parse(node.data) : node.data
+  }
+  return node ?? {}
+}
+function qqMessages(body) {
+  if (Array.isArray(body)) return body
+  for (const key of ['messages', 'data', 'items', 'list']) if (Array.isArray(body?.[key])) return body[key]
+  return []
+}
+function qqAddress(value) {
+  if (!value) return ''
+  if (typeof value === 'string') return value
+  return `${value.name || value.display_name || ''}${value.email || value.address ? ` <${value.email || value.address}>` : ''}`.trim()
+}
+function qqBusinessCode(value) {
+  if (!value || typeof value !== 'object') return null
+  if (typeof value.code === 'number' && value.code !== -32000) return value.code
+  for (const key of ['error', 'data']) if (value[key]) { const found = qqBusinessCode(typeof value[key] === 'string' ? JSON.parse(value[key]) : value[key]);if (found) return found }
+  if (typeof value.message === 'string' && value.message.trim().startsWith('{')) { try { return qqBusinessCode(JSON.parse(value.message)) } catch { return null } }
+  return null
+}
+
+async function qqMailPage(config, { cursor, since, now, token, fetcher, signal }) {
+  let sessionId = null, protocol = '2025-06-18', nextId = 1
+  const call = async (method, params) => {
+    const id = nextId++
+    const headers = { Authorization: 'Bearer ' + token, 'content-type': 'application/json', accept: 'application/json, text/event-stream', 'MCP-Protocol-Version': protocol }
+    if (sessionId) headers['Mcp-Session-Id'] = sessionId
+    const response = await fetcher(config.origin + '/mcp', { method: 'POST', headers, body: JSON.stringify({ jsonrpc: '2.0', id, method, params }), redirect: 'error', signal })
+    if (response.status === 401) { await response.body?.cancel().catch(() => {});throw problem('AUTHENTICATION_REQUIRED', 'QQ 邮箱授权已失效，请重新授权') }
+    if (response.status === 429) { await response.body?.cancel().catch(() => {});throw problem('RATE_LIMITED', 'QQ 邮箱限流，等待后重试', 300000) }
+    if (!response.ok) { await response.body?.cancel().catch(() => {});throw problem('PROVIDER_HTTP', 'QQ 邮箱服务暂时不可用') }
+    sessionId = response.headers.get('mcp-session-id') ?? sessionId
+    const text = await response.text()
+    let payload
+    if ((response.headers.get('content-type') ?? '').includes('text/event-stream')) {
+      for (const block of text.split(/\r?\n\r?\n/)) {
+        const data = block.split(/\r?\n/).filter(l => l.startsWith('data:')).map(l => l.slice(5).trimStart()).join('\n')
+        if (!data) continue
+        try { const parsed = JSON.parse(data);if (parsed.id === id || parsed.result !== undefined || parsed.error !== undefined) payload = parsed } catch { /* partial event */ }
+      }
+    } else { try { payload = JSON.parse(text) } catch { throw problem('PROVIDER_DATA', 'QQ 邮箱返回的不是有效 JSON') } }
+    if (!payload || payload.error) {
+      const code = qqBusinessCode(payload?.error)
+      if (code === 40101 || code === 40301 || code === 403) throw problem('AUTHENTICATION_REQUIRED', 'QQ 邮箱授权失效或缺少只读权限')
+      throw problem('PROVIDER_DATA', 'QQ 邮箱读取未成功')
+    }
+    const result = payload.result
+    if (method === 'tools/call') {
+      const blocks = Array.isArray(result?.content) ? result.content : []
+      const joined = blocks.filter(b => b?.type === 'text').map(b => b.text).join('\n')
+      let data = joined
+      try { data = JSON.parse(joined) } catch { /* plain text */ }
+      if (result?.isError || data?.error) {
+        const code = qqBusinessCode(data)
+        if (code === 40101 || code === 40301 || code === 403) throw problem('AUTHENTICATION_REQUIRED', 'QQ 邮箱授权失效或缺少只读权限')
+        throw problem('PROVIDER_DATA', 'QQ 邮箱工具读取未成功')
+      }
+      return data
+    }
+    return result
+  }
+  const tool = async (name, args) => qqUnwrap(await call('tools/call', { name, arguments: args }))
+  const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'dsh-projects', version: '1.0.0' } })
+  if (init?.protocolVersion) protocol = init.protocolVersion
+  const me = await tool('GetMe', {})
+  const aliases = Array.isArray(me.aliases) ? me.aliases : []
+  const primary = aliases.find(a => a?.is_primary === true) ?? aliases[0] ?? {}
+  if (String(primary.email ?? '').toLowerCase() !== config.accountId.toLowerCase() && primary.alias_id !== config.accountId) throw problem('AUTHENTICATION_REQUIRED', '来源凭据与所选邮箱身份不符')
+  const aliasId = cursor?.aliasId ?? primary.alias_id
+  const listed = await tool('ListMessages', { ...(aliasId ? { alias_id: aliasId } : {}), dir: 'inbox', limit: 50, after: new Date(cursor?.since ?? since).toISOString() })
+  const seen = new Set(cursor?.seen ?? [])
+  const fresh = qqMessages(listed)
+    .map(m => ({ id: m.message_id || m.id, at: Date.parse(m.created_at || m.date || m.sent_at || m.received_at || ''), summary: m }))
+    .filter(m => m.id && Number.isFinite(m.at) && m.at >= since && !seen.has(m.id))
+    .sort((a, b) => a.at - b.at || String(a.id).localeCompare(String(b.id))).slice(0, 20)
+  const records = []
+  for (const { id, at, summary } of fresh) {
+    const detail = qqUnwrap(await tool('GetMessage', { ...(aliasId ? { alias_id: aliasId } : {}), message_id: id }))
+    const rawBody = detail.body ?? detail.body_text ?? detail.text ?? detail.content ?? summary.snippet ?? ''
+    const isHtml = String(detail.body_format ?? '').toUpperCase() === 'HTML' || /<\s*(!doctype|html|body|div|p|table)[\s>]/i.test(String(rawBody).slice(0, 400))
+    const text = plain(isHtml ? stripHtml(rawBody) : String(rawBody), 20001)
+    const files = Array.isArray(detail.attachments) && detail.attachments.length ? '\n附件：' + detail.attachments.map(a => a.filename || a.name || '未命名').join('、') : ''
+    records.push(sourceRecordFor(config, {
+      id: String(detail.message_id ?? id), title: plain(detail.subject || summary.subject || '无主题', 300),
+      text: plain(text + files, 20001), occurredAt: validTime(Date.parse(detail.created_at || detail.date || detail.sent_at || detail.received_at || '') || at),
+      truncated: text.length > 20000, context: '发件人：' + plain(qqAddress(detail.from ?? summary.from ?? detail.sender) || '未知发件人', 200),
+    }))
+  }
+  const newest = records.reduce((max, r) => Math.max(max, r.occurredAt), cursor?.since ?? since)
+  return {
+    records: records.filter(r => r.occurredAt >= since),
+    cursor: { aliasId, since: Math.max(since, newest - 600_000), seen: [...new Set([...(cursor?.seen ?? []), ...fresh.map(m => m.id)])].slice(-200) },
+    caughtUp: true, pollAfterMs: 90_000,
+  }
 }

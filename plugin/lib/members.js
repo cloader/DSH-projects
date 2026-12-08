@@ -24,9 +24,11 @@ export function normalizeMembers(input, previous) {
     let modelSelection = null
     if (raw.modelSelection !== null && raw.modelSelection !== undefined) {
       const value = raw.modelSelection
-      if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model'].includes(k))) throw new Error('模型配置只接受 provider 和 model')
+      // reasoningEffort: the level picked with the model in a conversation's own menu (2026-12-01); nothing else is kept.
+      if (typeof value !== 'object' || Array.isArray(value) || Object.keys(value).some(k => !['provider', 'model', 'reasoningEffort'].includes(k))) throw new Error('模型配置只接受 provider、model 和推理等级')
+      if (value.reasoningEffort !== undefined && (typeof value.reasoningEffort !== 'string' || !/^[a-z]{1,16}$/.test(value.reasoningEffort))) throw new Error('推理等级无效')
       for (const key of ['provider', 'model']) if (typeof value[key] !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_./:@+-]{0,159}$/.test(value[key])) throw new Error('模型配置需要有效的 provider 和 model')
-      modelSelection = { provider: value.provider, model: value.model }
+      modelSelection = { provider: value.provider, model: value.model, ...(value.reasoningEffort ? { reasoningEffort: value.reasoningEffort } : {}) }
     }
     let runtimeSelection = null
     if (raw.runtimeSelection !== null && raw.runtimeSelection !== undefined) {

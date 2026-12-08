@@ -120,14 +120,19 @@ export class BoardDigest {
     return out
   }
 
-  /** The project that should be rewritten now, or null: moving, changed since its last paragraph, not rewritten too recently. */
+  /**
+   * The project that should be rewritten now, or null: moving, changed since its last paragraph, not rewritten too
+   * recently. A change in what waits on the owner (a task accepted, a new one delivered) does not wait out the gap: the
+   * paragraph would go on asking him for something already done.
+   */
   due(now = this.now()) {
     const tries = new Map()
     for (const e of this.hub.events) if (e.type === 'board.digest') tries.set(e.forProject, e)
+    const waits = print => String(print ?? '').slice(String(print ?? '').indexOf('|') + 1)
     for (const { p } of activeProjects(this.projects, now)) {
-      const last = tries.get(p.id)
-      if (last && !last.error && last.fingerprint === fingerprint(p)) continue
-      if (last && now - (last.tried ?? last.at) < MIN_GAP_MS) continue
+      const last = tries.get(p.id), print = fingerprint(p)
+      if (last && !last.error && last.fingerprint === print) continue
+      if (last && now - (last.tried ?? last.at) < MIN_GAP_MS && (last.error || waits(last.fingerprint) === waits(print))) continue
       return p
     }
     return null

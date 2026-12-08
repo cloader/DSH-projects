@@ -93,7 +93,9 @@ test('one run leaves checked suggestions as cards with their whole request, and 
   // The assistant's own card, not this worker's: never withdrawn by it.
   f.hubStore.append(HUB_ID, { type: 'card.proposed', cardId: 'c_mira', kind: 'next_step', title: '别人的卡', body: '', target: { projectId: null }, refs: [], actions: [], by: { kind: 'assistant', id: 'mira' } })
   answer = JSON.stringify({ suggestions: [], drop: [{ id: 's1', reason: '你已经在做了' }, { id: 's2', reason: '也撤掉' }] })
-  f.set(at(30, 14)); f.steps.everyMs = 1
+  // Later than every record above. Records are stamped with the real clock, so "later" is counted from it: the fixed
+  // date that stood here stopped being later on 2026-11-30, and from then on the second look never ran.
+  f.set(new Date(Date.now() + 13 * 86_400_000).setHours(14, 0, 0, 0)); f.steps.everyMs = 1
   const ranFingerprint = f.hub().events.findLast(e => e.type === 'nextsteps.ran').fingerprint
   assert.notEqual(ranFingerprint, f.steps.fingerprint(), 'the assistant\'s own card is news')
   const second = await f.steps.tick()

@@ -17,6 +17,7 @@ import { workersHtml } from './workers-page.js'
 import { decodeFileChunk } from './files.js'
 import { sessionHistory, taskExperience } from './task-experience.js'
 import { runtimeView } from './external-runtime.js'
+import { placeOf } from './computers.js'
 import { agentProfile } from './agent-profile.js'
 
 export const STATE_PATH = '/api/mira-projects/state'
@@ -107,6 +108,10 @@ function card(project, thread, driver, deviceExecutions) {
     // The task's own model pick, and the model its DSH session runs on now (or will start on).
     modelSelection: thread.modelSelection ?? null,
     model: taskModel(driver, project, thread),
+    // An outside runner's own model pick for this task, per runner.
+    runnerModels: thread.runnerModels ?? {},
+    // Which of the owner's computers its next round runs on (null: this machine), and why it is waiting for it, if it is.
+    computer: placeOf(project, key), computerWait: driver.computers?.waiting(project, key) ?? null,
     handoff: thread.handoff ?? null,
     status: driver.status(project.id, key),
     lastTurn: project.turns.get(key) ?? null,
@@ -181,6 +186,8 @@ function eventLine(project, thread, event) {
       if (decision === undefined || decision.threadId !== thread.id) return undefined
       return { text: `${memberName(project, event.by)}作废了拍板「${decision.question}」：${event.reason ?? ''}`, tone: 'closed' }
     }
+    case 'turn.cut':
+      return event.key === workerKey(thread.id) ? { text: String(event.error ?? '这一轮被打断了，会接着做'), tone: 'neutral' } : undefined
     case 'turn.failed':
       if (event.key !== workerKey(thread.id)) return undefined
       // E2E #17: an outside runner that is installed but not signed in fails with its own raw error; say what to do next.
@@ -294,7 +301,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
     })
   const p = projectId ? store.projects.get(projectId) : undefined
   const trash = [...store.trash.values()].sort((a, b) => b.deletedAt - a.deletedAt).map(t => ({ id: t.id, name: t.name, deletedAt: t.deletedAt, threads: t.threadOrder.length }))
-  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false } }
+  const base = { rev: store.rev + (hubStore?.rev ?? 0), projects, trash, dock: dock(store, driver, hubStore, deviceExecutions), runtimes: driver.external?.available?.() ?? { claude: false, codex: false }, runnerModelMenus: driver.external?.modelMenus?.() ?? {}, ...(driver.computers ? { computers: driver.computers.view(), joins: driver.computers.joinsView(), joinCommands: driver.computers.program?.fixed('127.0.0.1:18199') ?? null, hostName: driver.computers.hostName ?? '总台' } : {}) }
   if (p === undefined) return { ...base, project: null }
   return {
     ...base,
@@ -308,6 +315,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
       chat: p.chat.map(id => message(p, id)),
       files: [...p.files.values()].map(file => ({ ...file.versions.at(-1), versions: file.versions.map(v => v.revision) })),
       repository: p.repository,
+      computers: Object.fromEntries(p.computers ?? []), defaultComputer: p.defaultComputer ?? null,
       ...(devices ? { devices: devices.snapshot(p.id) } : {}),
       threads: p.threadOrder.map(id => card(p, p.threads.get(id), driver, deviceExecutions)),
       decisions: Object.fromEntries([...p.decisions].map(([id, d]) => [id, d])),
@@ -323,7 +331,7 @@ export function snapshot(store, driver, projectId, hubStore, devices, deviceExec
  * Register the routes.
  * @returns one disposer that removes them and releases waiting long-polls.
  */
-export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices }) {
+export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab, automations, files, repositories, devices, computers }) {
   const disposeFile = ctx.connection.fetch.register({ path: FILE_PATH, methods: ['GET'], requestBody: 'buffered', fetch: async request => {
     try {
       if (!files) throw new Error('项目文件服务尚未就绪')
@@ -562,8 +570,39 @@ export function registerRoutes(ctx, { store, driver, actions, mira, hub, gitlab,
             if (!driver.external) throw new Error('当前环境未开启外部执行')
             return json(await driver.external.takeover(project, workerKey(body.threadId)))
           }
+          // 2026-12-02: the owner's own computers (computers.js).
+          case 'setTaskComputer': return json(actions.setTaskComputer({ projectId: body.projectId, threadId: body.threadId, computerId: body.computerId }))
+          case 'setProjectComputer': return json(actions.setProjectComputer({ projectId: body.projectId, computerId: body.computerId, use: body.use, folderId: body.folderId }))
+          case 'setProjectDefaultComputer': return json(actions.setProjectDefaultComputer({ projectId: body.projectId, computerId: body.computerId }))
+          case 'computers':
+          case 'computerPair':
+          case 'computerRename':
+          case 'computerRemove':
+          case 'computerPause':
+          case 'computerOpen':
+          case 'computerLook':
+          case 'computerJoin':
+          case 'ownerHere':
+          case 'computerAsk': {
+            if (!computers) throw new Error('当前环境没有开启电脑')
+            if (body.op === 'computerPair') {
+              const { code, expiresAt } = computers.createPairing(), commands = computers.program?.commands(code, '127.0.0.1:18199')
+              if (!commands) throw new Error('还没有配置电脑从哪里连进来（computersUrl）')
+              return json({ code, expiresAt, commands })
+            }
+            if (body.op === 'computerRename') return json(computers.rename({ computerId: body.computerId, name: body.name }))
+            if (body.op === 'computerRemove') return json(computers.remove({ computerId: body.computerId }))
+            if (body.op === 'computerPause') return json(computers.setPaused({ computerId: body.computerId, paused: body.paused }))
+            if (body.op === 'computerOpen') return json(computers.setOpen({ computerId: body.computerId, open: body.open }))
+            if (body.op === 'computerLook') return json(computers.setLook({ computerId: body.computerId, look: body.look }))
+            if (body.op === 'computerJoin') return json(computers.answerJoin({ joinId: body.joinId, yes: body.yes, look: body.look }))
+            if (body.op === 'ownerHere') return json(computers.ownerHere({ platform: body.platform }))
+            if (body.op === 'computerAsk') return json({ ok: computers.askThere({ computerId: body.computerId, what: body.what }).ok })
+            return json({ computers: computers.view(), joins: computers.joinsView(), program: computers.program?.version ?? null })
+          }
           case 'setTaskRunner': return json(actions.setTaskRunner({ projectId: body.projectId, threadId: body.threadId, provider: body.provider }))
           case 'setTaskModel': return json(await actions.setTaskModel({ projectId: body.projectId, threadId: body.threadId, provider: body.provider, model: body.model }))
+          case 'setTaskRunnerModel': return json(actions.setTaskRunnerModel({ projectId: body.projectId, threadId: body.threadId, runner: body.runner, model: body.model }))
           case 'holdTask': return json(actions.holdTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'releaseTask': return json(actions.releaseTask({ projectId: body.projectId, threadId: body.threadId }))
           case 'personalPost': return json(personalOnly().post(body))

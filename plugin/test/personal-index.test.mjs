@@ -132,7 +132,7 @@ test('logical row/FTS corruption and a restored source prefix cannot silently hi
 
 test('damaged inverted-index segments rebuild from authoritative records',t=>{
  const f=fixture(t),id=f.actions.createProject({name:'倒排恢复'}).projectId;f.post(id,'INVERTED_SOURCE_NEEDLE');f.personal.search({query:'INVERTED_SOURCE_NEEDLE'})
- const db=new DatabaseSync(f.personal.index.file);db.enableDefensive(false);db.exec('DELETE FROM source_fts_idx; DELETE FROM source_fts_data WHERE id>10');db.close()
+ const db=new DatabaseSync(f.personal.index.file);db.enableDefensive?.(false);db.exec('DELETE FROM source_fts_idx; DELETE FROM source_fts_data WHERE id>10');db.close()
  assert.equal(f.personal.search({query:'INVERTED_SOURCE_NEEDLE'}).total,1)
 })
 

@@ -198,7 +198,7 @@ test('in a task session the executor answers the owner in plain text, and no rol
   assert.match(worker, /要交文件，就用一次 post_message 把回答和文件一起发出/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /别讲幕后怎么运作：不说「线程」「群聊」「卡片」「收件箱」「任务消息」/)
   assert.match(worker, /被 <mira-wake> 唤醒的回合，要让用户知道的事只用平台工具发/)
-  assert.match(worker, /回合里写下的纯文本不进项目记录、不算回复，但用户打开这个会话也看得到/)
+  assert.match(worker, /回合里写下的纯文本不算回复，但用户打开这个会话也看得到/)
   assert.doesNotMatch(worker, /谁也看不到/)
   for (const key of [COORDINATOR, MIRA, workerKey(f.threadId)]) assert.match(rolePrompt(f.project, key), /不写内部编号：消息 id（m_ 开头）、线程 id（t_ 开头）/)
 })
@@ -450,4 +450,22 @@ test('a task wake says how long ago the owner wrote there and how many messages 
   assert.equal(cadenceLine(project, COORDINATOR, now), '')
   project.events.push({ type: 'message.posted', threadId: 't_a', author: { kind: 'human', id: 'owner' }, at: now - 20e3 })
   assert.equal(cadenceLine(project, workerKey('t_a'), now), '他上次在这个任务里说话是不到 1 分钟前，那之后你发了 0 条消息。')
+})
+
+test('words typed straight into a task count the answer given there in plain text, but not twice when it was a post', () => {
+  const now = 1_800_000_000_000, key = workerKey('t_a')
+  const human = (extra = {}) => ({ type: 'message.posted', threadId: 't_a', author: { kind: 'human', id: 'owner' }, at: now - 10 * 60e3, ...extra })
+  const post = { type: 'message.posted', threadId: 't_a', author: { kind: 'assistant', id: 'executor' }, at: now - 9 * 60e3 }
+  const relay = { type: 'relay.sent', threadId: 't_a', to: [key], at: now - 5 * 60e3 }
+  const passedOn = { type: 'message.posted', threadId: 't_a', author: { kind: 'assistant', id: 'mira' }, to: [key], at: now - 4 * 60e3 }
+  // Answered in text (nothing recorded), then a relay woke it and it posted once.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), relay, post] }, key, now), /你发了 2 条消息/)
+  // A request the personal assistant passed on is addressed to it, not sent by it.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), passedOn, post] }, key, now), /你发了 2 条消息/)
+  // Answered in text, nothing since.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] })] }, key, now), /你发了 1 条消息/)
+  // Answered with one post (a file): that post is the answer.
+  assert.match(cadenceLine({ events: [human({ native: true, to: [] }), post] }, key, now), /你发了 1 条消息/)
+  // Words that came from the project page (not typed here) were not answered in that turn.
+  assert.match(cadenceLine({ events: [human({ to: [key] })] }, key, now), /你发了 0 条消息/)
 })

@@ -71,6 +71,19 @@ window.__ModuleLoader__.load({
 			return data;
 		}
 
+		/** Which kind of device this page is open on: "my computer" in what the owner says is the one they are at. */
+		const DEVICE = (() => {
+			const nav = globalThis.navigator || {}, ua = nav.userAgent || "", system = (nav.userAgentData && nav.userAgentData.platform) || nav.platform || "";
+			if (/iphone|ipad|ipod|android/i.test(ua) || (/mac/i.test(system) && nav.maxTouchPoints > 1)) return "phone";
+			return /win/i.test(system) ? "win32" : /mac/i.test(system) ? "darwin" : /linux|x11/i.test(system) ? "linux" : "";
+		})();
+		/** Told to the hub while the owner is typing or clicking here, at most every 20 seconds; the last device they used counts. */
+		if (DEVICE && globalThis.document && globalThis.addEventListener) {
+			let told = 0;
+			const tell = () => { const now = Date.now();if (now - told < 20000) return;told = now;act("ownerHere", { platform: DEVICE }).catch(() => {}); };
+			for (const kind of ["keydown", "pointerdown"]) globalThis.addEventListener(kind, tell, { capture: true, passive: true });
+		}
+
 		/** One revision stream per origin, shared without sending source content between tabs. */
 		function createRevisionFeed({ fetcher, locks, Channel, channelName = "mira-projects:revision", fallbackMs = 3000, retryMs = 2000 }) {
 			let state = { rev: -1, error: null }, active = null;
@@ -135,8 +148,16 @@ window.__ModuleLoader__.load({
 			return revisionFeed ||= createRevisionFeed({ fetcher: (...args) => fetch(...args), locks: window.navigator?.locks, Channel: window.BroadcastChannel,
 				channelName: "mira-projects:revision:" + new URL("api/mira-projects/revision", document.baseURI).pathname });
 		}
+		const snapshotCache = new Map();
+		function cachedSnapshot(url, initial) { return snapshotCache.get(url) ?? initial; }
+		function rememberSnapshot(url, state) {
+			snapshotCache.delete(url); snapshotCache.set(url, state);
+			if (snapshotCache.size > 30) snapshotCache.delete(snapshotCache.keys().next().value);
+			return state;
+		}
 		function useServerSnapshot(url, initial) {
-			const [state, setState] = useState(initial), feed = revisions(), revision = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
+			const [state, setState] = useState(() => cachedSnapshot(url, initial)), [prevUrl, setPrevUrl] = useState(url), feed = revisions(), revision = useSyncExternalStore(feed.subscribe, feed.getSnapshot, feed.getSnapshot);
+			if (prevUrl !== url) { setPrevUrl(url); setState(cachedSnapshot(url, initial)); }
 			useEffect(() => {
 				const abort = new AbortController();let alive = true;
 				const pause = ms => new Promise(resolve => {
@@ -147,7 +168,7 @@ window.__ModuleLoader__.load({
 					try {
 						const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: abort.signal }), body = await response.json();
 						if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-						if (alive) setState({ ...body, loaded: true, error: null });
+						if (alive) setState(rememberSnapshot(url, { ...body, loaded: true, error: null }));
 						// Child execution and device presence can change without a
 						// domain event. Preserve periodic refresh using short reads.
 						await pause(20000);
@@ -166,14 +187,14 @@ window.__ModuleLoader__.load({
 			let feed = sharedFeeds.get(url);
 			if (feed) return feed;
 			const listeners = new Set(), revision = revisions();
-			let state = initial, timer = null, abort = null, users = 0, seenRev = null, offRevision = null;
+			let state = cachedSnapshot(url, initial), timer = null, abort = null, users = 0, seenRev = null, offRevision = null;
 			const emit = () => { for (const listener of listeners) listener(); };
 			const load = async () => {
 				abort?.abort(); const controller = abort = new AbortController();
 				try {
 					const response = await fetch(url, { credentials: "same-origin", cache: "no-store", signal: controller.signal }), body = await response.json();
 					if (!response.ok || body.error) throw Error(body.error || `HTTP ${response.status}`);
-					state = { ...body, loaded: true, error: null };
+					state = rememberSnapshot(url, { ...body, loaded: true, error: null });
 				} catch (error) { if (controller.signal.aborted) return; state = { ...state, loaded: true, error: error.message }; }
 				emit();
 			};
@@ -829,6 +850,7 @@ window.__ModuleLoader__.load({
 				h(ProjectIconPicker, { project }),
 				h("label", null, "项目名", h("input", { "aria-label": "项目名", value: name, maxLength: 80, required: true, onChange: e => setName(e.target.value) })),
 				h("label", null, "项目说明", h("textarea", { "aria-label": "项目说明", value: instructions, rows: 8, maxLength: 20000, onChange: e => setInstructions(e.target.value) })),
+				h(ProjectComputers, { project }),
 				// The project assistant is kept in what is saved but not listed: it is not a member the owner manages. The
 				// per-task roles the project assistant wrote sit under a fold: the owner sees tasks and models, not roles.
 				...(() => { const field = (member, index) => {
@@ -840,7 +862,7 @@ window.__ModuleLoader__.load({
 						h("label", null, "职责说明", h("textarea", { value: member.persona, rows: 2, maxLength: 4000, onChange: e => update(index, { persona: e.target.value }) })),
 						member.role === "worker" ? h("label", null, "由谁执行", h("select", { value: runner, "aria-label": `${member.name}由谁执行`, onChange: e => update(index, { runtimeSelection: e.target.value === "dsh" ? null : { provider: e.target.value, deviceId: "local" } }) },
 							h("option", { value: "dsh" }, "DSH（默认）"),
-							Object.keys(RUNNER_NAMES).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
+							Object.keys(RUNNER_NAMES).filter(id => listedRunner(id, runtimes, runner)).map(id => h("option", { key: id, value: id, disabled: !runtimes[id] && runner !== id }, RUNNER_NAMES[id] + (runtimes[id] ? "" : "（这台机器没装）"))))) : null,
 						h("label", null, "使用模型", h("select", { value, disabled: runner !== "dsh", "aria-label": `${member.name}使用模型`, onChange: e => update(index, { modelSelection: e.target.value ? JSON.parse(e.target.value) : null }) },
 							h("option", { value: "" }, "跟随 DSH 默认模型"),
 							value && !models.some(m => m.value === value) ? h("option", { value }, `${member.modelSelection.provider} / ${member.modelSelection.model}（当前配置）`) : null,
@@ -1366,9 +1388,9 @@ window.__ModuleLoader__.load({
 		}
 		/** A sent mention in the owner's bubble: DSH's own chip. A project opens on click; an agent is a name. */
 		/** Why an assistant was woken, in the owner's words, by the wake's reason. */
-		const WAKE_TITLES = { spawn: "收到新任务", message: "有新消息", decision: "拍板有了答复", handoff: "交接", relay: "收到转达", configuration: "项目设置改了", thread_state: "任务状态有变化",
+		const WAKE_TITLES = { spawn: "收到新任务", message: "有新消息", decision: "拍板有了答复", handoff: "交接", relay: "收到消息", configuration: "项目设置改了", thread_state: "任务状态有变化",
 			conversation: "你发来消息", morning: "早上整理", evening: "晚上回顾", owner: "你让它现在整理", attention: "有事要看", no_platform_call: "提醒它回复", unanswered: "提醒它回你" };
-		const WAKE_FLAGS = { 新线程: "新任务", 线程状态: "任务状态", 用户: "你的消息", 用户交还: "你交还了", 换了执行者: "换了执行方式", 决策已答复: "拍板有答复", "有 @": "提到它" };
+		const WAKE_FLAGS = { 新线程: "新任务", 线程状态: "任务状态", 用户: "你的消息", 转达: "传话", 用户交还: "你交还了", 换了执行者: "换了执行方式", 决策已答复: "拍板有答复", "有 @": "提到它" };
 		const TRIGGER_TITLES = { goal: "继续执行目标", "agent-message": "收到任务消息", "team-message": "收到团队消息", "subagent-settled": "子任务有更新", webhook: "收到外部事件", schedule: "自动化任务", "tool-jobs": "后台任务有更新", "cordis-host-runner": "插件状态更新" };
 		const WAKE_ICONS = { spawn: "tasks", message: "reply", conversation: "reply", unanswered: "reply", no_platform_call: "reply", decision: "decide", morning: "clock", evening: "clock" };
 		function triggerText(content) {
@@ -1386,8 +1408,9 @@ window.__ModuleLoader__.load({
 			for (const line of m[2].split("\n").map(l => l.trim())) {
 				let x;
 				if ((x = /^- (.+?)：(\d+) 条(?:（(.+)）)?$/.exec(line))) {
-					const where = x[1].replace(/^线程(「.*」)$/, "$1");
-					const flags = (x[3] ? x[3].split("、") : []).filter(f => !(reason === "spawn" && f === "新线程")).map(f => WAKE_FLAGS[f] || f);
+					const raw = (x[3] ? x[3].split("、") : []).filter(f => !(reason === "spawn" && f === "新线程"));
+					const where = x[1] === "群聊" ? (raw.includes("转达") ? "项目助理" : "项目对话") : x[1].replace(/^线程(「.*」)$/, "$1");
+					const flags = raw.map(f => WAKE_FLAGS[f] || f);
 					parts.push(flags.length ? `${where} ${flags.join("、")}` : reason === "spawn" ? where : `${where} ${x[2]} 条`);
 				} else if ((x = /^(?:项目里有 \d+ 条新动态|新动态 \d+ 条)：(.+?)。/.exec(line))) parts.push(x[1]);
 				else if ((x = /用户附言：(.+)$/.exec(line))) parts.push(`附言：${x[1]}`);
@@ -1424,19 +1447,21 @@ window.__ModuleLoader__.load({
 		 * reminders to the assistant are not shown; anything else is one plain line. The raw prompt stays on the developer page.
 		 */
 		/** Hides the other rows of the turn it sits in (steps, tool calls, the 「已完成，用时」 line, the tail), in its own conversation only. */
-		function QuietTurn({ keepTrigger }) {
+		function QuietTurn({ keepTrigger, unlessText }) {
 			const [turn, setTurn] = useState("");
 			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
-			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"]) [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
+			// unlessText: only while the turn has no words for the owner (its answer renders as markdown outside the thinking block).
+			const spoke = unlessText ? `:not(:has([data-chat-turn="${turn}"][data-chat-flow-kind="assistant-step"] [class*="_markdown_"]:not([data-variant="think"] *))):not(:has([data-chat-turn="${turn}"] .mp4-posted))` : "";
+			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
 		}
 		function MiraTrigger({ node }) {
 			const d = (node && node.data) || {}, personal = usePersonal(), onScreen = useOnScreenSession(), task = useTaskOf(onScreen);
 			const raw = triggerText(d.content), wake = readWake(raw), kind = d.source && d.source.kind, at = d.time ? new Date(d.time).getTime() : Date.now();
-			const line = (icon, title, detail) => h("section", { className: "mp4-trig", "data-turn-trigger": true },
+			const line = (icon, title, detail, extra) => h("section", { className: "mp4-trig", "data-turn-trigger": true },
 				h("div", { className: "mp4-trig-row" }, h(Icon, { name: icon, size: 13 }), h("span", { className: "mp4-trig-title" }, title),
 					detail ? h("span", { className: "mp4-trig-detail" }, detail) : null,
-					d.time ? h("time", { className: "mp4-trig-time", dateTime: new Date(d.time).toISOString() }, clock(d.time)) : null));
+					d.time ? h("time", { className: "mp4-trig-time", dateTime: new Date(d.time).toISOString() }, clock(d.time)) : null), extra || null);
 			if (!wake) return line("inbox", TRIGGER_TITLES[kind] || "收到执行请求");
 			if (wake.reason === "no_platform_call" || wake.reason === "unanswered") return null;
 			const bubble = (key, caption, text) => h("div", { key, className: "mp4-trig-said" }, caption ? h("span", { className: "mp4-trig-from" }, h(Icon, { name: "reply", size: 12 }), caption) : null, h("div", { className: "mp4-trig-bubble" }, h(RichText, { text, members: [] })));
@@ -1453,7 +1478,10 @@ window.__ModuleLoader__.load({
 			// What the owner typed right here is already on screen as their own message: nothing to add.
 			// Its turn only repeats what was answered right there (the platform stops a second answer): hide the whole turn.
 			if (wake.project === "总管" && wake.reason === "conversation" && typedInSession(personal.messages, at, wake.said)) return h(QuietTurn, { keepTrigger: false });
-			return line(wake.icon, wake.title, wake.detail);
+			// The project assistant's own woken turn (a task changed state, a relay) that ended without a word for the owner:
+			// the line and the 「已完成，用时」 row say nothing, so the whole turn is hidden. A turn that did speak stays as it is.
+			const silent = wake.project !== "总管" && task.loaded && !task.owner ? h(QuietTurn, { keepTrigger: false, unlessText: true }) : null;
+			return line(wake.icon, wake.title, wake.detail, silent);
 		}
 
 		function MentionChip({ node, raw, interactive }) {
@@ -1793,7 +1821,7 @@ window.__ModuleLoader__.load({
 			const change = async enabled => { setBusy(true);setError(null);setNotice(null);try { await personalCommand("connectorConfigure", { id: source.id, enabled, expectedRevision: source.revision }, "connector:" + source.id);setNotice(enabled ? "已开启，只同步此后新资料。" : "已暂停，已经保存的资料保留。"); } catch (e) { setError(e.message); } finally { setBusy(false); } };
 			return h("section", { className: "mp-connector-source", "aria-label": "连接来源：" + source.name },
 				h("div", { className: "mp-connector-source-head" }, h("strong", null, source.name), h("span", { className: "mp-pill" }, connectorStateLabel[source.state] || "等待同步")),
-				h("p", { className: "mp-hint" }, source.provider === "graph-mail" ? "Microsoft 365 邮箱，只读" : "飞书会话，只读", "，已保存 ", source.records, " 条", source.expiredRecords ? `，已到期 ${source.expiredRecords} 条` : ""),
+				h("p", { className: "mp-hint" }, ({ "graph-mail": "Microsoft 365 邮箱，只读", gmail: "Gmail 邮箱，只读", "qq-mail": "QQ 邮箱，只读", "imap-mail": "Gmail 邮箱（IMAP），只读" })[source.provider] || "飞书会话，只读", "，已保存 ", source.records, " 条", source.expiredRecords ? `，已到期 ${source.expiredRecords} 条` : ""),
 				h("p", { className: "mp-hint" }, source.coverage),
 				source.lastSyncAt ? h("p", { className: "mp-hint" }, "最近同步：", new Date(source.lastSyncAt).toLocaleString(), source.caughtUp ? "，已读完本轮资料" : "，仍有资料待同步") : null,
 				source.nextAttemptAt && ["error", "rate-limited"].includes(source.state) ? h("p", { className: "mp-hint" }, "下次尝试：", new Date(source.nextAttemptAt).toLocaleString()) : null,
@@ -2102,7 +2130,9 @@ window.__ModuleLoader__.load({
 		}
 
 		/** Who runs a task when it is not a DSH Session: Claude Code or Codex on this machine. Such a task has no Session to open. */
-		const RUNNER_NAMES = { claude: "Claude Code", codex: "Codex" };
+		const RUNNER_NAMES = { claude: "Claude Code", codex: "Codex", kimi: "Kimi Code", opencode: "OpenCode", qwen: "Qwen Code", grok: "Grok Build", factory: "Factory Droid", qoder: "Qoder", codebuddy: "CodeBuddy Code", antigravity: "Antigravity" };
+		/** Claude Code and Codex are always listed; the others (through oar) only when this machine has them, or the task already uses one. */
+		const listedRunner = (id, runtimes, current) => id === "dsh" || id === "claude" || id === "codex" || Boolean(runtimes[id]) || id === current;
 		const isOutside = thread => Boolean(thread && thread.runtime && thread.runtime.provider !== "dsh");
 		const EXECUTOR_NAMES = { dsh: "DSH", ...RUNNER_NAMES };
 		/** A model id as people read it: "deepseek-flash" → "DeepSeek Flash", "gpt-5-4" → "GPT 5.4". */
@@ -2639,9 +2669,12 @@ window.__ModuleLoader__.load({
 		 * A change applies from the task's next round; a round that is running finishes with the executor it started with.
 		 */
 		function TaskRunner({ project, thread }) {
-			const runtimes = useSnapshot().runtimes || {}, catalog = useModelCatalog();
+			const snap = useSnapshot(), runtimes = snap.runtimes || {}, menus = snap.runnerModelMenus || {}, catalog = useModelCatalog();
 			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
 			const next = thread.runner || "dsh", bound = thread.runtime ? thread.runtime.provider : null, name = id => EXECUTOR_NAMES[id] || id;
+			// Where it runs: one of the owner's own computers, or this machine. On a computer only what that computer has can be picked.
+			const computers = snap.computers || [], place = thread.computer || null, pc = place ? computers.find(c => c.id === place) : null, host = snap.hostName || "总台";
+			const here = id => id === "dsh" ? true : place ? Boolean(pc && pc.executors[id]) : Boolean(runtimes[id]);
 			const closed = thread.state === "done" || thread.resolved, running = thread.status === "running", held = thread.held;
 			const call = async (op, body) => {
 				setBusy(true); setError(null);
@@ -2654,24 +2687,37 @@ window.__ModuleLoader__.load({
 			const find = sel => sel ? groups.find(g => g.id === sel.provider)?.models.find(m => m.id === sel.model) : null;
 			const modelLabel = sel => sel ? (find(sel)?.name || modelName(sel)) : "默认模型";
 			const fallback = thread.sessionId ? "沿用会话原来的模型" : `默认模型${catalog && catalog.default ? `（${modelLabel(catalog.default)}）` : ""}`;
-			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) : "");
+			const pickedFor = id => (thread.runnerModels || {})[place ? `${id}@${place}` : id] || "";
+			const menuOf = id => place ? (pc && pc.executors[id] && pc.executors[id].models ? { default: null, choices: pc.executors[id].models.map(m => ({ id: m, name: m })) } : null) : menus[id];
+			const runnerModelName = id => { const m = menuOf(id), v = m ? pickedFor(id) || m.default : ""; return v ? ((m.choices || []).find(c => c.id === v) || {}).name || v : ""; };
+			const used = name(bound || next) + ((bound || next) === "dsh" && current ? " " + modelLabel(current) : (bound || next) !== "dsh" && runnerModelName(bound || next) ? " " + runnerModelName(bound || next) : "") + (pc ? `，在「${pc.name}」上` : "");
 			if (closed) return h(Section, { label: "执行" }, h("p", { className: "mp4-muted" }, `由 ${used} 执行，任务已结束`), thread.handoff ? h("p", { className: "mp4-muted mp4-note" }, handoffNote(thread.handoff)) : null);
 			const key = sel => sel ? JSON.stringify({ provider: sel.provider, model: sel.model }) : "";
 			const models = next !== "dsh" ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: key(current), disabled: busy || !catalog, "aria-label": "模型", onChange: e => call("setTaskModel", JSON.parse(e.target.value)) },
 				current ? null : h("option", { value: "" }, catalog ? fallback : "正在读取模型…"),
 				current && !find(current) ? h("option", { value: key(current) }, modelLabel(current)) : null,
 				groups.map(g => h("optgroup", { key: g.id, label: g.name || g.id }, g.models.map(m => h("option", { key: m.id, value: key({ provider: g.id, model: m.id }) }, m.name || m.id)))));
+			const menu = next !== "dsh" ? menuOf(next) : null;
+			const outsideModels = !menu || !(menu.choices || []).length ? null : h("select", { className: "mp4-agent-select mp4-setline-select", value: pickedFor(next), disabled: busy, "aria-label": "模型", onChange: e => call("setTaskRunnerModel", { runner: next, model: e.target.value || "default" }) },
+				h("option", { value: "" }, menu.default ? `默认（${(menu.choices.find(c => c.id === menu.default) || {}).name || menu.default}）` : "默认模型"),
+				pickedFor(next) && !menu.choices.some(c => c.id === pickedFor(next)) ? h("option", { value: pickedFor(next) }, pickedFor(next)) : null,
+				menu.choices.map(c => h("option", { key: c.id, value: c.id }, c.name || c.id)));
+			const wait = thread.computerWait, waitText = wait ? (wait.why === "removed" ? "在等一台已移除的电脑，换一台" : wait.why === "paused" ? `等「${wait.name}」恢复接活` : `等「${wait.name}」连上`) : null;
 			const status = held ? `你接手中，${clock(held.at)} 起${running ? "，它这一轮跑完就停" : ""}`
+				: waitText ? waitText
 				: bound && bound !== next ? `下一轮起换成 ${name(next)}${running ? `，${name(bound)} 这一轮先做完` : ""}`
 				: running ? "正在执行" : "自动执行";
 			const hint = !held ? null
 				: isOutside(thread) ? "想自己在终端里接着同一个会话做，用下面「接着做」里的命令。做完点交还，执行者会被告知这段时间变了什么。"
 				: "可以直接在这个任务的对话里说话，也可以自己改工作区。做完点交还，执行者会被告知这段时间变了什么。";
 			const row = (key, name, control) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, name), control);
+			const anywhere = computers.length || place;
 			return h(CardGroup, { label: "执行" },
+				anywhere ? row("place", "在哪跑", h("select", { className: "mp4-agent-select mp4-setline-select", value: place || "", disabled: busy, "aria-label": "在哪跑", onChange: e => call("setTaskComputer", { computerId: e.target.value || null }) },
+					h("option", { value: "" }, host), computers.map(c => h("option", { key: c.id, value: c.id }, c.name + (c.online ? (c.paused ? "（已暂停）" : "") : "（没连上）"))), place && !pc ? h("option", { value: place }, "已移除的电脑") : null)) : null,
 				row("harness", "执行方式", h("select", { className: "mp4-agent-select mp4-setline-select", value: next, disabled: busy, "aria-label": "用什么执行", onChange: e => call("setTaskRunner", { provider: e.target.value }) },
-					Object.keys(EXECUTOR_NAMES).map(id => h("option", { key: id, value: id, disabled: id !== "dsh" && !runtimes[id] && next !== id }, EXECUTOR_NAMES[id] + (id === "dsh" || runtimes[id] ? "" : "（这台机器没装）"))))),
-				models ? row("model", "模型", models) : null,
+					Object.keys(EXECUTOR_NAMES).filter(id => place ? here(id) || id === next || id === "codex" || id === "claude" : listedRunner(id, runtimes, next)).map(id => h("option", { key: id, value: id, disabled: !here(id) && next !== id }, EXECUTOR_NAMES[id] + (here(id) ? "" : place ? "（那台电脑没装）" : "（这台机器没装）"))))),
+				models ? row("model", "模型", models) : outsideModels ? row("model", "模型", outsideModels) : null,
 				h("div", { className: "mp4-setline" },
 					h("span", { className: "mp4-setline-k mp4-setline-plain mp4-muted mp4-ell" }, status),
 					held
@@ -2721,7 +2767,7 @@ window.__ModuleLoader__.load({
 						? h("div", { className: "mp4-follow-acts" }, h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: fetchTake }, take ? "重新生成命令" : "在终端接着做"))
 						: h("p", { className: "mp4-muted mp4-note" }, `${name} 跑完第一轮后，这里会给出接着同一个会话做的命令。`),
 					take ? h("div", { className: "mp4-merge" }, h("code", { className: "mp4-mono" }, take.command), h("button", { type: "button", className: "mp4-link-btn", onClick: ev => copyCode(ev, take.command, said) }, copied || "复制")) : null,
-					take ? h("p", { className: "mp4-muted mp4-note" }, take.busy ? `${name} 这会儿正在跑这个任务。等它这一轮结束再接手，免得两边同时改。` : "粘到 DSH 这台机器的终端里运行（DSH 的「新建终端」就行）。任务卡、收件箱这些项目工具都带着。") : null,
+					take ? h("p", { className: "mp4-muted mp4-note" }, take.busy ? `${name} 这会儿正在跑这个任务。等它这一轮结束再接手，免得两边同时改。` : take.computer ? `粘到「${take.computer}」的${/^Set-Location/.test(take.command) ? " PowerShell" : "终端"}里运行。` : "粘到 DSH 这台机器的终端里运行（DSH 的「新建终端」就行）。任务卡、收件箱这些项目工具都带着。") : null,
 					error ? h("p", { className: "mp4-err" }, error) : null),
 				h(Section, { label: "对话" },
 					h("div", { className: "mp4-filepane mp4-thread" },
@@ -2973,7 +3019,7 @@ window.__ModuleLoader__.load({
 		function suggestionsFor(waiting, said) {
 			// A task with two open decisions gives the same line twice; each line is offered once.
 			return [...new Set([
-				...waiting.filter(x => x.decision).map(x => `「${x.title}」按推荐的回复`),
+				...waiting.filter(x => x.decision && Number.isInteger(x.decision.recommended)).map(x => `「${x.title}」按推荐的回复`),
 				...waiting.filter(x => x.kind === "review").map(x => `帮我把「${x.title}」验收了`),
 				"今天做了什么",
 			])].filter(s => !said.has(s)).slice(0, 4);
@@ -3561,11 +3607,101 @@ window.__ModuleLoader__.load({
 				error ? h("p", { className: "mp4-err" }, error) : null);
 		}
 
+		// ---------------------------------------------------------------- the owner's own computers (computers.js)
+		const COMPUTER_LEVEL_NAMES = [["folder", "只在文件夹里改"], ["full", "不限制"]];
+		const COMPUTER_AGENT_NAMES = { codex: "Codex", claude: "Claude Code" };
+		const computerState = c => !c.online ? (c.seenAt ? `没连上，上次 ${dayLabel(c.seenAt)} ${clock(c.seenAt)}` : "没连上") : c.paused ? "已暂停" : "在线";
+		/** One computer: what it is doing, what it allows. Whatever gives more is confirmed at that computer, not here. */
+		function ComputerCard({ c, projects }) {
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null), [name, setName] = useState(null), [removing, setRemoving] = useState(false);
+			const call = async (op, body = {}) => {
+				setBusy(true); setError(null);
+				try { await act(op, { computerId: c.id, ...body }); return true; }
+				catch (e) { setError(String(e?.message || e)); return false; }
+				finally { setBusy(false); }
+			};
+			const ask = (op, folderId) => call("computerAsk", { what: { op, ...(folderId ? { folderId } : {}) } });
+			const line = (key, label, value, small) => h("div", { key, className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, label, small ? h("small", null, small) : null), h("span", { className: "mp4-setline-v mp4-pc-v" }, value));
+			const seg = (label, options, current, pick) => h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": label }, options.map(([id, text]) => h("button", { key: String(id), type: "button", role: "radio", "aria-checked": current === id, className: current === id ? "mp4-seg-on" : "", disabled: busy || !c.online || Boolean(c.asking), onClick: () => current === id || pick(id) }, text)));
+			const seg2 = (label, options, current, pick) => h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": label }, options.map(([id, text]) => h("button", { key: String(id), type: "button", role: "radio", "aria-checked": current === id, className: current === id ? "mp4-seg-on" : "", disabled: busy, onClick: () => current === id || pick(id) }, text)));
+			const link = (text, onClick, extra = {}) => h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick, ...extra }, text);
+			const agents = Object.entries(c.executors).map(([id, a]) => `${COMPUTER_AGENT_NAMES[id] || id}${a.version ? " " + a.version : ""}`);
+			const doing = c.runs.map(r => { const p = projects.find(x => x.id === r.projectId), t = p && (p.threads || []).find(x => x.id === r.threadId); return t ? t.title : null; }).filter(Boolean);
+			const waiting = { add_folder: "在那台电脑上选文件夹", level_full: "在那台电脑上点同意", screen_on: "在那台电脑上点同意", chats_on: "在那台电脑上点同意", update: "在那台电脑上点更新" }[c.asking];
+			return h("div", { className: "mp4-setgroup mp4-pc" },
+				h("div", { className: "mp4-setlist" },
+					h("div", { className: "mp4-setline" },
+						name === null ? h("span", { className: "mp4-setline-k" }, h("span", null, h("i", { className: "mp4-pc-dot" + (c.online && !c.paused ? " mp4-pc-on" : ""), "aria-hidden": true }), c.name), h("small", null, [computerState(c), c.here ? "你正在用" : null, c.system].filter(Boolean).join("，")))
+							: h("form", { className: "mp4-setline-k", onSubmit: async e => { e.preventDefault(); if (await call("computerRename", { name })) setName(null); } }, h("input", { className: "mp4-pc-name", value: name, maxLength: 40, autoFocus: true, "aria-label": "电脑名", onChange: e => setName(e.target.value), onKeyDown: e => { if (e.key === "Escape") setName(null); } })),
+						h("span", { className: "mp4-setline-v mp4-pc-v" },
+							removing ? h(React.Fragment, null, link("确认移除", () => call("computerRemove"), { className: "mp4-mem-link mp4-danger" }), link("取消", () => setRemoving(false)))
+								: h(React.Fragment, null, name === null ? link("改名", () => setName(c.name)) : null, c.pausedThere ? null : link(c.paused ? "恢复" : "暂停", () => call("computerPause", { paused: !c.paused })), link("移除", () => setRemoving(true))))),
+					doing.length ? line("doing", "正在做", doing.join("、")) : null,
+					c.pausedThere ? line("there", "在那台电脑上暂停了", "到那台电脑上恢复") : null,
+					c.level ? line("level", "派到这里的任务", seg("权限", COMPUTER_LEVEL_NAMES, c.level, id => ask(id === "full" ? "level_full" : "level_folder")), c.level === "full" ? "能跑任何命令、读写任何文件" : c.commands ? "只能写项目文件夹，命令也不能联网" : "只能读写项目文件夹，不能跑命令") : null,
+					c.level ? line("screen", "看屏幕和操作", seg("看屏幕和操作", [[false, "关"], [true, "开"]], c.screen, on => ask(on ? "screen_on" : "screen_off"))) : null,
+					c.level ? line("chats", "AI 对话记录给其他电脑看", seg("AI 对话记录给其他电脑看", [[false, "关"], [true, "开"]], c.chats, on => ask(on ? "chats_on" : "chats_off")), c.chats ? "Claude Code、Codex 的对话和笔记，只能看，像密钥的字打码" : null) : null,
+					line("look", "它上面的 AI 能看其他电脑和项目", seg2("它上面的 AI 能看其他电脑和项目", [[false, "关"], [true, "开"]], c.look, look => call("computerLook", { look })), c.look ? "你在那台电脑上用的 AI，只能看，密钥和隐藏文件除外" : null),
+					line("open", "给哪些项目用", seg2("给哪些项目用", [[true, "所有项目"], [false, "选中的项目"]], c.open, open => call("computerOpen", { open }))),
+					h("div", { key: "folders", className: "mp4-setline" }, h("span", { className: "mp4-setline-k" }, "放行的文件夹", c.folders.length ? null : h("small", null, "没放行时，任务在它自己的文件夹里做")), h("span", { className: "mp4-setline-v mp4-pc-v" }, link("添加", () => ask("add_folder"), { disabled: busy || !c.online || Boolean(c.asking) }))),
+					c.folders.map(f => h("div", { key: f.id, className: "mp4-setline" }, h("span", { className: "mp4-setline-k mp4-setline-plain mp4-ell", title: f.path }, f.label, h("small", null, f.whole ? "只能看，密钥和隐藏文件除外" : f.write ? "可以改" : "只能看")), h("span", { className: "mp4-setline-v mp4-pc-v" }, link("移除", () => ask("remove_folder", f.id), { disabled: busy || !c.online || Boolean(c.asking) })))),
+					agents.length || c.level ? line("agents", "执行者", ["DSH", ...agents].join("、")) : null),
+				waiting ? h("p", { className: "mp4-muted mp4-note" }, waiting) : null,
+				c.answered && c.answered.error ? h("p", { className: "mp4-err" }, c.answered.error) : c.answered && !c.answered.done && !c.asking ? h("p", { className: "mp4-muted mp4-note" }, "那台电脑上没有同意") : null,
+				c.outdated && c.online ? h("p", { className: "mp4-muted mp4-note" }, c.update ? ["有新版本 ", h("button", { key: "go", type: "button", className: "mp4-mem-link", disabled: busy || Boolean(c.asking), onClick: () => ask("update") }, "更新")] : "有新版本：在那台电脑上用「添加电脑」的命令重装一次就会更新") : null,
+				error ? h("p", { className: "mp4-err" }, error) : null);
+		}
+		/** 助理设置 → 电脑. */
+		function ComputersSetup() {
+			const snap = useSnapshot(), list = snap.computers || [], joins = snap.joins || [], commands = snap.joinCommands;
+			const [adding, setAdding] = useState(false), [kind, setKind] = useState(/Win/i.test(navigator.userAgent) ? "windows" : "mac"), [before, setBefore] = useState([]), [busy, setBusy] = useState(false), [error, setError] = useState(null), [copied, setCopied] = useState("");
+			const fresh = adding ? list.find(c => !before.includes(c.id)) : null;
+			const start = () => { setError(commands ? null : "还没有配置电脑从哪里连进来（computersUrl）"); setBefore(list.map(c => c.id)); setAdding(Boolean(commands)); };
+			const answer = async (joinId, yes, look) => {
+				setBusy(true); setError(null);
+				try { await act("computerJoin", { joinId, yes, look }); }
+				catch (e) { setError(String(e?.message || e)); }
+				finally { setBusy(false); }
+			};
+			const said = label => { setCopied(label); setTimeout(() => setCopied(""), 2000); };
+			return h("div", { className: "mp4-setgroup" },
+				joins.map(j => h("div", { key: j.id, className: "mp4-join" },
+					h("div", { className: "mp4-join-who" }, h("b", null, `「${j.name}」想接进来`), h("small", null, j.system || j.kind)),
+					h("div", { className: "mp4-join-digits" }, h("span", null, "核对那台电脑上的四个数字"), h("strong", null, j.digits)),
+					h("div", { className: "mp4-join-acts" },
+						h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: () => answer(j.id, true, true) }, "同意，它的 AI 能看其他电脑和项目"),
+						h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => answer(j.id, true, false) }, "只接入"),
+						h("button", { type: "button", className: "mp4-mem-link", disabled: busy, onClick: () => answer(j.id, false) }, "不同意")))),
+				list.map(c => h(ComputerCard, { key: c.id, c, projects: snap.projects || [] })),
+				adding && !fresh ? h("div", { className: "mp4-setgroup" },
+					h("span", { className: "mp4-seg", role: "radiogroup", "aria-label": "系统", style: { alignSelf: "flex-start" } }, [["mac", "Mac"], ["windows", "Windows"]].map(([id, label]) => h("button", { key: id, type: "button", role: "radio", "aria-checked": kind === id, className: kind === id ? "mp4-seg-on" : "", onClick: () => setKind(id) }, label))),
+					h("p", { className: "mp4-muted" }, kind === "mac" ? "在那台 Mac 的「终端」里粘贴，回车：" : "在那台 Windows 的 PowerShell 里粘贴，回车："),
+					h("div", { className: "mp4-merge" }, h("code", { className: "mp4-mono" }, commands[kind]), h("button", { type: "button", className: "mp4-link-btn", onClick: ev => copyCode(ev, commands[kind], said) }, copied || "复制")),
+					h("p", { className: "mp4-muted mp4-note" }, "跑完以后，这里会出现那台电脑，点「同意」就接上。")) : null,
+				fresh ? h("p", { className: "mp4-muted" }, `已接上「${fresh.name}」。`) : null,
+				h("div", { className: "mp4-follow-acts" }, adding && !fresh ? null : h("button", { type: "button", className: "mp4-sug", disabled: busy, onClick: start }, "添加电脑")),
+				error ? h("p", { className: "mp4-err" }, error) : null);
+		}
+		/** Project settings: which of the owner's computers this project may use, in which folder, and where its new tasks run. */
+		function ProjectComputers({ project }) {
+			const snap = useSnapshot(), list = snap.computers || [], used = project.computers || {}, host = snap.hostName || "总台";
+			const [busy, setBusy] = useState(false), [error, setError] = useState(null);
+			if (!list.length) return null;
+			const call = async (op, body) => { setBusy(true); setError(null); try { await act(op, { projectId: project.id, ...body }); } catch (e) { setError(String(e?.message || e)); } finally { setBusy(false); } };
+			return h("fieldset", { className: "mp-member-settings" }, h("legend", null, "电脑"),
+				h("label", null, "新任务在哪跑", h("select", { value: project.defaultComputer || "", disabled: busy, "aria-label": "新任务在哪跑", onChange: e => call("setProjectDefaultComputer", { computerId: e.target.value || null }) },
+					h("option", { value: "" }, host), list.map(c => h("option", { key: c.id, value: c.id }, c.name)))),
+				list.map(c => { const mine = used[c.id] || (c.open ? { folderId: null } : null), value = !mine ? "" : mine.folderId || "own"; return h("label", { key: c.id }, c.name, h("select", { value, disabled: busy, "aria-label": `${c.name} 上的文件夹`, onChange: e => call("setProjectComputer", e.target.value === "" ? { computerId: c.id, use: false } : { computerId: c.id, use: true, folderId: e.target.value === "own" ? null : e.target.value }) },
+					c.open ? null : h("option", { value: "" }, "不用"), h("option", { value: "own" }, "项目自己的文件夹"), c.folders.map(f => h("option", { key: f.id, value: f.id }, f.label + (f.write ? "" : "（只能看）"))),
+					mine && mine.folderId && !c.folders.some(f => f.id === mine.folderId) ? h("option", { value: mine.folderId }, "已不再放行的文件夹") : null)); }),
+				error ? h("p", { className: "mp-error" }, error) : null);
+		}
+
 		const retentionDays = days => days ? `保留 ${days} 天` : "长期保留";
 		const retentionLine = policy => !policy ? "" : policy.rawDays === policy.summaryDays ? `原文和活动摘要${retentionDays(policy.rawDays)}` : `原文${retentionDays(policy.rawDays)}，活动摘要${retentionDays(policy.summaryDays)}`;
 		/** Mira's settings and sources, reachable from her Session: device activity, mail and Feishu, retention, today's board. */
 		function MiraMore({ snap }) {
-			const [dialog, setDialog] = useState(null), [sourceRef, setSourceRef] = useState(null), today = useToday(), attention = today.attention, skills = (today.dream && today.dream.skills) || [];
+			const [dialog, setDialog] = useState(null), [sourceRef, setSourceRef] = useState(null), today = useToday(), all = useSnapshot(), attention = today.attention, skills = (today.dream && today.dream.skills) || [];
 			const openSource = ref => { setDialog(null); setSourceRef(ref); };
 			const row = (label, desc, onClick, icon = "chevron") => h("button", { key: label, type: "button", className: "mp4-setrow", onClick },
 				h("span", { className: "mp4-setrow-text" }, h("span", { className: "mp4-setrow-title" }, label), desc ? h("span", { className: "mp4-setrow-desc" }, desc) : null), h(Icon, { name: icon, size: 14 }));
@@ -3578,6 +3714,8 @@ window.__ModuleLoader__.load({
 					row("邮件与飞书来源", "个人助理能读的外部资料", () => setDialog("connectors")),
 					row("飞书实时读取", "读取飞书消息和文档，只读", () => setDialog(dialog === "feishuLive" ? null : "feishuLive")),
 					dialog === "feishuLive" ? h("div", { className: "mp4-setup" }, h(FeishuLiveSetup, null), h(AskMira, { text: "帮我设置飞书实时读取：" })) : null,
+					Array.isArray(all.computers) ? row("电脑", (all.joins || []).length ? `「${all.joins[0].name}」想接进来，等你同意` : all.computers.length ? all.computers.map(c => `${c.name} ${computerState(c)}`).join("，") : "让任务在你自己的电脑上做", () => setDialog(dialog === "computers" ? null : "computers")) : null,
+					dialog === "computers" ? h("div", { className: "mp4-setup" }, h(ComputersSetup, null)) : null,
 					row("电脑文件", "暂停、指定文件夹或全部文件，只读", () => setDialog(dialog === "macFiles" ? null : "macFiles")),
 					dialog === "macFiles" ? h("div", { className: "mp4-setup" }, h(MacFilesSetup, null), h(AskMira, { text: "帮我管理个人助理能读的电脑文件夹：" })) : null,
 					attention ? row("飞书主动提醒", ATTENTION_MODES[attention.mode] || attention.mode, () => setDialog(dialog === "attention" ? null : "attention")) : null,
@@ -4272,7 +4410,39 @@ window.__ModuleLoader__.load({
 			const raw = "kind" in block ? block.call?.argsRaw : block.phase === "start" ? block.argsRaw : "";
 			const text = usePacedText(toolArgs(block).text || partialTextField(raw || ""));
 			if (!text) return h(ToolLine, { icon: "reply" }, "正在写回复…");
-			return h("div", { className: "mp4-posted" }, h(RichText, { text, members: [] }));
+			// Once the turn is over the same words show below it (TurnPostsTail); inside the folded work they are one line.
+			return h("div", null, h("div", { className: "mp4-posted" }, h(RichText, { text, members: [] })),
+				h("div", { className: "mp4-posted-short" }, h(ToolLine, { icon: "reply" }, "回复了你，见这一轮末尾")));
+		}
+		/** What a turn said to the owner through post_message, in order. */
+		function turnPosts(turn) {
+			const out = [];
+			for (const step of (turn && turn.steps) || []) {
+				const data = step && step.data && typeof step.data.get === "function" ? step.data.get("assistant-step") : null;
+				for (const b of (data && data.blocks) || []) {
+					if (!b || b.kind !== "tool-call" || b.name !== "post_message") continue;
+					let a = {}; try { a = JSON.parse(b.argsRaw || "{}") || {}; } catch (_) { a = {}; }
+					const text = typeof a.text === "string" ? a.text.trim() : "";
+					if (text) out.push({ id: b.callId || String(out.length), text });
+				}
+			}
+			return out;
+		}
+		/**
+		 * As in a Claude Projects thread, an assistant speaks to the owner through post_message, and a turn that ends on a tool
+		 * has no "answer" for DSH: the whole turn, words included, folds under 「已完成，用时」. Its words are shown again here,
+		 * below the turn, and the copy inside the fold becomes one line.
+		 */
+		function TurnPostsTail({ turn }) {
+			if (!turn || turn.status !== "closed") return null;
+			const posts = turnPosts(turn);
+			if (!posts.length) return null;
+			const n = turn.turn, flow = `[data-chat-flow]:has([data-mp4-posts="${n}"]) [data-chat-turn="${n}"]`, scope = `${flow}[data-chat-flow-kind="tool-call"]`;
+			// Words it also wrote outside post_message became DSH's answer row: in a thread those were never for the owner, and
+			// they repeat the post, so only the post shows (the work above still holds every step).
+			return h("div", { className: "mp4-turnposts", "data-mp4-posts": n },
+				h("style", null, `${scope} .mp4-posted{display:none}${scope} .mp4-posted-short{display:block}${flow}[data-chat-flow-kind="assistant-step"]:not([data-turn-process-member]){display:none}`),
+				posts.map(p => h("div", { key: p.id, className: "mp4-posted" }, h(RichText, { text: p.text, members: [] }))));
 		}
 		// The project assistant's own tools, one line each in its conversation.
 		function OpenThreadView({ block }) { const a = toolArgs(block); return h(ToolLine, { icon: "tasks" }, a.title ? `开了任务「${a.title}」` : "正在开任务…"); }
@@ -5508,7 +5678,7 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-toolline{display:flex;align-items:center;gap:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3);min-width:0}
 .mp4-inbox-head{background:none;border:0;padding:0;margin:0;cursor:pointer;font-family:inherit;text-align:left;max-width:100%;transition:color 250ms ease-out}.mp4-inbox-head:hover{color:var(--mp4-fg)}.mp4-inbox-chev{flex:none;display:inline-flex;transition:transform 250ms ease-out}.mp4-inbox-head[aria-expanded="true"] .mp4-inbox-chev{transform:rotate(90deg)}
 .mp4-inbox-list{list-style:none;margin:8px 0 4px 8px;padding:0 0 0 12px;border-left:.5px solid var(--mp4-hair2);display:flex;flex-direction:column;gap:8px;font-size:14px;line-height:24px;color:var(--mp4-fg)}.mp4-inbox-list>li{display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden}.mp4-inbox-who{color:var(--mp4-fg2);margin-right:8px}
-.mp4-posted{font-size:14px;line-height:1.75;padding:4px 0}
+.mp4-posted{font-size:14px;line-height:1.75;padding:4px 0}.mp4-posted-short{display:none}.mp4-turnposts{display:flex;flex-direction:column;gap:12px;margin-bottom:8px}
 .mp4-ask{border:.5px solid var(--mp4-hair2);border-radius:8px;padding:12px;display:flex;flex-direction:column;gap:8px;max-width:560px;font-size:14px;background:var(--mp4-bg);line-height:24px}
 .mp4-ask-done{border-color:var(--mp4-hair);font-size:14px;color:var(--mp4-fg2);display:block;line-height:24px}
 .mp4-dock-asks{display:flex;flex-direction:column;gap:8px;padding:12px max(var(--dsh-composer-side-clearance,16px),calc((100% - var(--dsh-composer-card-max-width,712px))/2)) 8px;background:linear-gradient(to bottom,transparent,var(--mp4-bg) 12px)}.mp4-dock-asks .mp4-ask{max-width:none;box-shadow:none}
@@ -5539,6 +5709,16 @@ html[data-mira-ball] .mp4-panel-body{margin-bottom:var(--mira-pet-room,112px);-w
 .mp4-setline-k{min-width:0;font-size:14px;line-height:24px;font-weight:500;color:var(--mp4-fg);overflow-wrap:anywhere}.mp4-setline-plain{font-weight:400}
 .mp4-setline-v{flex:none;max-width:60%;text-align:right;font-size:14px;line-height:24px;color:var(--mp4-fg3);overflow-wrap:anywhere}
 .mp4-setline-select.mp4-agent-select{width:auto;max-width:100%;min-width:180px}
+.mp4-join{display:flex;flex-direction:column;gap:12px;border:.5px solid var(--mp4-hair2);border-radius:12px;padding:16px}
+.mp4-join-who{display:flex;flex-direction:column;font-size:14px;line-height:24px}.mp4-join-who b{font-weight:500;overflow-wrap:anywhere}.mp4-join-who small,.mp4-join-digits span{font-size:14px;line-height:24px;opacity:.75}
+.mp4-join-digits{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}.mp4-join-digits strong{font-size:16px;line-height:24px;font-weight:600;letter-spacing:.12em;font-variant-numeric:tabular-nums}
+.mp4-join-acts{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px}
+.mp4-pc-v{display:flex;flex-wrap:wrap;justify-content:flex-end;gap:4px 12px;max-width:70%}
+.mp4-pc .mp4-setline-k>span{display:inline-flex;align-items:center;gap:8px;min-width:0}
+.mp4-pc .mp4-setline{flex-wrap:wrap}.mp4-pc .mp4-setline-k{flex:1 1 140px}.mp4-pc .mp4-setline-v{max-width:100%;justify-content:flex-start}
+.mp4-pc-dot{flex:none;width:6px;height:6px;border-radius:4px;background:var(--rx-gray-8)}.mp4-pc-on{background:var(--rx-green-9)}
+.mp4-pc-name{font:inherit;color:inherit;background:var(--mp4-bg);border:.5px solid var(--mp4-hair2);border-radius:8px;padding:4px 8px;width:100%;max-width:220px}
+.mp4-mem-link.mp4-danger{color:var(--rx-red-11)}
 .mp4-setlist>.mp4-setfold{padding:0}.mp4-setfold>summary{list-style:none;cursor:pointer}.mp4-setfold>summary::-webkit-details-marker{display:none}.mp4-setfold>summary:hover{background:var(--mp4-hover)}.mp4-setfold[open]>summary{border-bottom:.5px solid var(--mp4-hair)}.mp4-setfold>.mp4-prompt{margin:0;padding:12px;max-height:320px;overflow:auto;border:0;border-radius:0}
 div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){display:none}
 /* Below 768px DSH always fills the window with its right panel (RightbarSeat's autoFullscreen): its "exit fullscreen" button can only close the panel, like the collapse button, and a split leaves two columns too narrow to use, while its icon is all but the collapse one. Keep the one way out. Wider windows keep all three; a split stays on its shortcut and on dragging a tab. */
@@ -5743,6 +5923,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 			// The plugin's own tools read as cards in the conversation instead of raw calls.
 			const views = { request_decision: DecisionToolView, update_card: UpdateCardView, inbox_read: InboxReadView, post_message: PostMessageView, message_coordinator: MessageCoordinatorView, withdraw_decision: WithdrawDecisionView,
 				open_thread: OpenThreadView, add_member: AddMemberView, message_thread: MessageThreadView, list_threads: ListThreadsView, read_thread: ReadThreadView, no_reply: NoReplyView };
+			ctx.effect(() => ctx.slots.inject("conversation.chat.turnTail", () => ctx.slots.register({ name: "conversation.chat.turnTail", id: "mira-projects-posts", order: -10, priority: 10, locale: NS }, TurnPostsTail)), "mira-projects: replies below a finished turn");
 			for (const [tool, View] of Object.entries(views)) ctx.effect(() => ctx.slots.inject("tool.call.toolview", () => ctx.slots.register({ name: "tool.call.toolview", key: tool, locale: NS, inject: (sessionId) => ({ sessionId }) }, View)), `mira-projects: ${tool} view`);
 			// No floating pet (the owner, 2026-11-18 night: 「右下角的悬浮球这个功能就关掉」): the pixel figure is the assistant's
 			// avatar only. MiraBall stays in the code, unregistered.
@@ -5817,7 +5998,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;

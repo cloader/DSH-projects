@@ -459,18 +459,40 @@ export function skillMembers(projects) {
   return out
 }
 
+let skillHubCache = null
+function skillHubIndex(events) {
+  if (skillHubCache && skillHubCache.events === events && skillHubCache.length === events.length) return skillHubCache.byKey
+  const byKey = new Map()
+  for (const e of events) {
+    if (e.type !== 'skill.proposed' && e.type !== 'skill.decided') continue
+    let entry = byKey.get(e.key)
+    if (!entry) byKey.set(e.key, entry = { proposals: [], decisions: [] })
+    if (e.type === 'skill.proposed') entry.proposals.push(e); else entry.decisions.push(e)
+  }
+  skillHubCache = { events, length: events.length, byKey }
+  return byKey
+}
+const projectSkillCache = new WeakMap()
+function projectSkillInputs(project) {
+  const hit = projectSkillCache.get(project)
+  if (hit && hit.events === project.events && hit.length === project.events.length) return hit
+  const entry = { events: project.events, length: project.events.length, delivered: firstDelivered(project), words: ownerWords(project) }
+  projectSkillCache.set(project, entry)
+  return entry
+}
+
 /** One executor's record: tasks it took, the owner's words after a delivery, every version of its 做事说明. */
 export function skillRecord(hub, project, member) {
-  const delivered = firstDelivered(project), threads = [...project.threads.values()].filter(t => t.assignee === member.id)
+  const { delivered, words } = projectSkillInputs(project)
+  const threads = [...project.threads.values()].filter(t => t.assignee === member.id)
   const mine = new Map(threads.map(t => [t.id, t]))
-  const feedback = ownerWords(project).filter(w => w.threadId && mine.has(w.threadId) && delivered.has(w.threadId) && w.seq > delivered.get(w.threadId))
+  const feedback = words.filter(w => w.threadId && mine.has(w.threadId) && delivered.has(w.threadId) && w.seq > delivered.get(w.threadId))
     .map(w => ({ at: w.at, text: w.text, thread: mine.get(w.threadId).title }))
   const changes = project.events.filter(e => e.type === 'member.persona' && e.memberId === member.id)
   const versions = [{ version: 1, persona: changes[0]?.before ?? member.persona ?? '', at: null, why: '最初的说明' },
     ...changes.map((e, i) => ({ version: i + 2, persona: e.persona, at: e.at, why: e.why ?? (e.revertTo ? `退回到第 ${e.revertTo} 版` : '') }))]
   const key = `${project.id}/${member.id}`
-  const proposals = hub.events.filter(e => e.type === 'skill.proposed' && e.key === key)
-  const decisions = hub.events.filter(e => e.type === 'skill.decided' && e.key === key)
+  const { proposals = [], decisions = [] } = skillHubIndex(hub.events).get(key) ?? {}
   const last = proposals.at(-1), open = last && !decisions.some(d => d.proposalId === last.id) ? last : null
   const trialDecision = decisions.at(-1)?.choice === 'trial' ? decisions.at(-1) : null
   const since = Math.max(last?.at ?? 0, decisions.at(-1)?.at ?? 0)

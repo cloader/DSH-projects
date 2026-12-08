@@ -90,10 +90,12 @@ for (const provider of ['claude', 'codex']) {
     const actions = new Actions(store, driver)
     const tools = createTools({ defineTool: definition => definition, store, driver, actions })
     const external = new ExternalRuntime(ctx, store, driver, actions, tools, {
+      loadOar: async () => null,
       root: join(root, 'runtime'),
       // The runner's environment is an allow-list, so the stand-in's own switches are handed over here, by the test.
       spawn: (_command, args, options) => spawn(process.execPath, [fakePath, ...args], { ...options, env: { ...options.env, ...Object.fromEntries(['FAKE_LOG', 'FAKE_SESSION'].filter(name => process.env[name] !== undefined).map(name => [name, process.env[name]])) } }),
       timeoutMs: 20_000, inactivityMs: 10_000,
+      models: { claude: 'cfg-claude', codex: 'cfg-codex' }, modelChoices: { claude: ['pick-claude'], codex: ['pick-codex'] },
     })
     driver.external = external
     t.after(async () => { await external.stop();delete process.env.FAKE_LOG;rmSync(root, { recursive: true, force: true }) })
@@ -115,6 +117,7 @@ for (const provider of ['claude', 'codex']) {
     assert.equal(project.turns.get(key).failed, false)
     assert.equal(project.events.some(event => event.type === 'runtime.event' && event.kind === 'tool'), true)
 
+    actions.setTaskRunnerModel({ projectId, threadId, runner: provider, model: `pick-${provider}` })
     actions.ownerPost({ projectId, threadId, text: '再说一句' })
     slot.reason = 'message'
     await driver.run(projectId, key, slot)
@@ -123,6 +126,9 @@ for (const provider of ['claude', 'codex']) {
     assert.equal(replies.every(message => message.text === `${provider} 已交付`), true)
     const invocations = readFileSync(logPath, 'utf8').trim().split('\n').map(JSON.parse)
     assert.equal(invocations.length, 2)
+    const flag = provider === 'claude' ? '--model' : '-m', modelOf = argv => argv.includes(flag) ? argv[argv.indexOf(flag) + 1] : null
+    assert.equal(modelOf(invocations[0]), `cfg-${provider}`, 'the configured model while the task has no pick')
+    assert.equal(modelOf(invocations[1]), `pick-${provider}`, "the task's own pick on its next round")
     if (provider === 'claude') {
       assert.deepEqual(invocations[1].slice(-2), ['--resume', nativeId])
       assert.equal(invocations[1].includes(nativeId) && invocations[0].includes(nativeId), false)
@@ -140,6 +146,27 @@ for (const provider of ['claude', 'codex']) {
     const replay = new ProjectStore(join(root, 'data'), { warn() {} })
     replay.load()
     assert.deepEqual(runtimeView(replay.get(projectId).sessions.get(key)), runtimeView(binding))
+  })
+}
+
+for (const [name, events, expected] of [
+  ['a connection it picked up again by itself is not a failed turn', [
+    { type: 'thread.started', thread_id: 'n1' }, { type: 'error', message: 'Reconnecting... 1/5 (stream disconnected before completion)' },
+    { type: 'item.completed', item: { type: 'agent_message', text: '做完了' } }, { type: 'turn.completed', usage: {} }], '做完了'],
+  ['a turn it gave up on is one', [
+    { type: 'thread.started', thread_id: 'n1' }, { type: 'error', message: 'Reconnecting... 5/5' }, { type: 'turn.failed', error: { message: 'servers overloaded' } }], /servers overloaded/],
+  ['an error with no verdict after it is one', [
+    { type: 'thread.started', thread_id: 'n1' }, { type: 'error', message: 'Reconnecting... 5/5' }], /Reconnecting/],
+]) {
+  test(`codex: ${name}`, async () => {
+    const external = new ExternalRuntime({ logger: { warn() {} } }, { append() {} }, {}, {}, [], {
+      loadOar: async () => null, timeoutMs: 20_000, inactivityMs: 10_000,
+      spawn: (_command, _args, options) => spawn(process.execPath, ['-e', 'for (const e of JSON.parse(process.env.EVENTS)) console.log(JSON.stringify(e))'],
+        { ...options, env: { ...options.env, EVENTS: JSON.stringify(events) } }),
+    })
+    const run = external.runCodex({ id: 'p', threads: new Map() }, 'w:t', { runtime: 'codex', sessionId: 's' }, 'prompt', tmpdir(), { socketPath: '/nowhere' }, null)
+    if (typeof expected === 'string') assert.deepEqual(await run, { output: expected })
+    else await assert.rejects(run, expected)
   })
 }
 
