@@ -45,3 +45,11 @@ test("a task pins what it waits on now and who moves next; nothing once it is do
   assert.equal(client.taskStatusLine(project, { id: "a", state: "review_ready", resolved: true }), null)
   assert.equal(client.taskStatusLine(project, null), null)
 })
+
+test("a task row says where the task stands now, in one line, until it is done", () => {
+  assert.equal(client.taskNow({ state: "blocked", experience: { summary: { progress: "要再点一次允许\n第二行" } } }), "要再点一次允许")
+  assert.equal(client.taskNow({ state: "working", experience: { execution: { active: true, label: "正在跑测试" }, summary: { progress: "旧的" } } }), "正在跑测试")
+  assert.equal(client.taskNow({ state: "done", experience: { summary: { progress: "x" } } }), "")
+  assert.equal(client.taskNow({ state: "review_ready", resolved: true, experience: { summary: { progress: "x" } } }), "")
+  assert.equal(client.taskNow({ state: "working" }), "")
+})

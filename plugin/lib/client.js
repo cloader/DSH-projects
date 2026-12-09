@@ -1483,6 +1483,17 @@ window.__ModuleLoader__.load({
 			const rule = turn ? `[data-chat-flow]:has([data-mp4-quiet="${turn}"])${spoke} [data-chat-turn="${turn}"]${keepTrigger ? ':not([data-chat-flow-kind="turn-trigger"])' : ""}{display:none}` : "";
 			return h("span", { ref, hidden: true, "data-mp4-quiet": turn }, rule ? h("style", null, rule) : null);
 		}
+		/**
+		 * The project assistant's woken turn (a task changed state, a relay) once it has answered: the 「任务状态有变化」 line and
+		 * the 「已完成，用时」 row go, and only its words stay, as Claude Projects shows the coordinator's posts. While it runs
+		 * (no answer yet) both rows show, so the owner still sees it working.
+		 */
+		function WokenTurn() {
+			const [turn, setTurn] = useState("");
+			const ref = useCallback(el => { const t = el && el.closest("[data-chat-turn]")?.getAttribute("data-chat-turn"); if (t && /^\d+$/.test(t)) setTurn(t); }, []);
+			const rule = turn ? `[data-chat-flow]:has([data-mp4-woken="${turn}"]):has([data-chat-turn="${turn}"][data-turn-process-answer]) [data-chat-turn="${turn}"]:is([data-chat-flow-kind="turn-trigger"],[data-chat-flow-kind="turn-process"]){display:none}` : "";
+			return h("span", { ref, hidden: true, "data-mp4-woken": turn }, rule ? h("style", null, rule) : null);
+		}
 		function MiraTrigger({ node }) {
 			const d = (node && node.data) || {}, personal = usePersonal(), onScreen = useOnScreenSession(), task = useTaskOf(onScreen);
 			const raw = triggerText(d.content), wake = readWake(raw), kind = d.source && d.source.kind, at = d.time ? new Date(d.time).getTime() : Date.now();
@@ -1508,7 +1519,7 @@ window.__ModuleLoader__.load({
 			if (wake.project === "总管" && wake.reason === "conversation" && typedInSession(personal.messages, at, wake.said)) return h(QuietTurn, { keepTrigger: false });
 			// The project assistant's own woken turn (a task changed state, a relay) that ended without a word for the owner:
 			// the line and the 「已完成，用时」 row say nothing, so the whole turn is hidden. A turn that did speak stays as it is.
-			const silent = wake.project !== "总管" && task.loaded && !task.owner ? h(QuietTurn, { keepTrigger: false, unlessText: true }) : null;
+			const silent = wake.project !== "总管" && task.loaded && !task.owner ? h(React.Fragment, null, h(QuietTurn, { keepTrigger: false, unlessText: true }), h(WokenTurn)) : null;
 			return line(wake.icon, wake.title, wake.detail, silent);
 		}
 
@@ -2431,6 +2442,12 @@ window.__ModuleLoader__.load({
 			const [done, total] = Array.isArray(t.checklist) && t.checklist.length ? [t.checklist.filter(c => c.done).length, t.checklist.length] : Array.isArray(t.checks) ? t.checks : [0, 0];
 			return total && done < total ? `${done}/${total}` : "";
 		}
+		/** Where a task stands now, in its own summary's words, for the second line of its row; nothing once it is done. */
+		function taskNow(t) {
+			if (!t || t.state === "done" || t.resolved) return "";
+			const exp = t.experience || {};
+			return String((exp.execution?.active ? exp.execution.label : exp.summary?.progress) || "").split("\n")[0];
+		}
 		function TaskProgress({ thread }) {
 			const text = taskProgress(thread);
 			return text ? h("span", { className: "mp4-row-progress", title: "怎么算完成：已做到 " + text }, text) : null;
@@ -2439,7 +2456,8 @@ window.__ModuleLoader__.load({
 			// One line per task, as Codex lists its chats: status icon, title, time; the state and summary show on hover and in 任务详情.
 			const row = t => h("button", { key: t.id, type: "button", className: "mp4-row mp4-row-line" + (activeId === t.id ? " mp4-row-on" : ""), title: [t.title, t.experience?.reason || taskPill(t)[0], t.summary].filter(Boolean).join("\n"), onClick: () => onOpen(t.id) },
 				h(StatusIcon, { status: taskStatus(t) }),
-				h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+				h("span", { className: "mp4-row-main" }, h("span", { className: "mp4-ell mp4-row-title" }, t.title),
+					taskNow(t) ? h("span", { className: "mp4-ell mp4-row-now" }, taskNow(t)) : null),
 				h(TaskProgress, { thread: t }),
 				h("span", { className: "mp4-time mp4-muted" }, t.updatedAt ? clock(t.updatedAt) : ""));
 			// Grouped by what each task needs, as Claude Projects groups its threads: yours to act on first, then running, then to accept.
@@ -5854,7 +5872,8 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 .mp4-mark{display:block;image-rendering:pixelated}.mp4-mark-working rect:nth-child(n+46){animation:mp4-mark-blink 960ms steps(1,end) infinite}@keyframes mp4-mark-blink{50%{opacity:.25}}@media (prefers-reduced-motion:reduce){.mp4-mark-working rect{animation:none}}
 .mp4-letter-av{display:inline-flex;align-items:center;justify-content:center;box-sizing:border-box;border-radius:8px;font-weight:600;line-height:1;color:color-mix(in srgb,var(--av-tint) 70%,var(--rx-gray-12));background-color:color-mix(in srgb,var(--av-tint) 16%,var(--rx-gray-1));background-image:repeating-conic-gradient(color-mix(in srgb,var(--av-tint) 10%,transparent) 0 25%,transparent 0 50%);background-size:4px 4px}
 .mp4-file-filter{height:32px;border-radius:8px;background:var(--mp4-fill);border-color:transparent}.mp4-file-filter:focus{background:var(--rx-gray-1);border-color:var(--rx-gray-7);box-shadow:none}.mp4-file-filter::-webkit-search-cancel-button{filter:grayscale(1);opacity:.45;cursor:pointer}
-.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}.mp4-row-progress{flex:none;font-size:14px;line-height:24px;padding:0 8px;border-radius:8px;background:var(--rx-gray-3);color:var(--rx-gray-11);font-variant-numeric:tabular-nums}
+.mp4-row.mp4-row-line{display:flex;align-items:center;gap:8px;min-height:32px;padding:8px 8px;border-radius:8px}.mp4-row-line .mp4-row-title{flex:1;min-width:0;font-size:14px;line-height:24px;font-weight:400;color:var(--mp4-fg)}.mp4-row-line .mp4-time{flex:none;font-size:14px;line-height:24px}.mp4-row-line.mp4-row-on{background:var(--rx-gray-3)}.mp4-row-line .mp4-row-main{flex:1;min-width:0;display:flex;flex-direction:column}.mp4-row-line .mp4-row-main .mp4-row-title{flex:none}.mp4-row-line .mp4-row-now{font-size:14px;line-height:24px;color:var(--rx-gray-11)}.mp4-row.mp4-row-line:has(.mp4-row-now){align-items:flex-start}
+[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:has(~ [data-chat-flow-kind="turn-tail"]){opacity:0;transition:opacity 150ms ease-out}[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="assistant-step"]:hover + [data-chat-flow-kind="turn-tail"],[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:hover,[data-chat-flow]:has(.mp4-trig,.mp4-turnposts) [data-chat-flow-kind="turn-tail"]:focus-within{opacity:1}.mp4-row-progress{flex:none;font-size:14px;line-height:24px;padding:0 8px;border-radius:8px;background:var(--rx-gray-3);color:var(--rx-gray-11);font-variant-numeric:tabular-nums}
 .mp-retention-dialog .mp-handoff-form>label{margin:0;padding:12px 16px;border:.5px solid var(--rx-gray-6);background:var(--rx-gray-1)}.mp-retention-dialog .mp-handoff-form>label+label{margin-top:-16px;border-top-width:0}.mp-retention-dialog .mp-handoff-form>label:first-of-type{border-radius:12px 12px 0 0}.mp-retention-dialog .mp-handoff-form>label:last-of-type{border-radius:0 0 12px 12px}.mp-retention-dialog .mp-handoff-form>label:first-of-type:last-of-type{border-radius:12px}
 .mp4-seg{flex:none;display:inline-flex;gap:4px;padding:4px;border-radius:8px;background:var(--rx-gray-3)}.mp4-seg>button{all:unset;cursor:pointer;padding:4px 12px;border-radius:8px;font-size:14px;line-height:24px;color:var(--mp4-fg3)}.mp4-seg>button.mp4-seg-on{background:var(--rx-gray-1,#fff);color:var(--mp4-fg);font-weight:500;box-shadow:0 0 0 .5px var(--rx-gray-6)}.mp4-seg>button:disabled{opacity:.45;cursor:default}.mp4-seg>button:focus-visible{outline:2px solid var(--rx-blue-9);outline-offset:1px}
 .mp4-kb{display:grid;grid-template-columns:repeat(auto-fit,minmax(320px,1fr));gap:12px;align-items:start}
@@ -6082,7 +6101,7 @@ div:has(> [data-slot="sidebar.right.tab.guide.entry"] [data-mira-guide-skip]){di
 		exports.apply = apply;
 		exports.inject = inject;
 		exports.executionRows = executionRows;
-		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine;
+		exports.livePosts = livePosts; exports.turnPosts = turnPosts; exports.readView = readView; exports.rememberSnapshot = rememberSnapshot; exports.heldView = heldView; exports.taskGroups = taskGroups; exports.taskProgress = taskProgress; exports.taskStatusLine = taskStatusLine; exports.taskNow = taskNow;
 		exports.skillDiff = skillDiff; exports.kanbanLine = kanbanLine; exports.STATUS_LOOK = STATUS_LOOK; exports.bannerOf = bannerOf; exports.timelineRows = timelineRows; exports.deliveredFiles = deliveredFiles; exports.sizeLabel = sizeLabel;
 		exports.mentionCandidates = mentionCandidates; exports.deliveryOrder = deliveryOrder; exports.titledOnly = titledOnly; exports.mentionClipboard = mentionClipboard; exports.mentionText = mentionText; exports.mentionNames = mentionNames; exports.mentionRule = mentionRule; exports.iconSpec = iconSpec; exports.modelName = modelName; exports.executorOf = executorOf; exports.shownName = shownName; exports.isProjectExecutor = isProjectExecutor; exports.taskStatus = taskStatus; exports.projectLook = projectLook; exports.layoutTimeline = layoutTimeline; exports.readWake = readWake; exports.wakeMessages = wakeMessages; exports.typedInSession = typedInSession; exports.workspaceScene = workspaceScene; exports.inboxItems = inboxItems; exports.miraScene = miraScene; exports.sceneShift = sceneShift; exports.isTemplate = isTemplate; exports.lookCells = lookCells; exports.lookPortrait = lookPortrait; exports.bestTemplate = bestTemplate; exports.hotkeyFrom = hotkeyFrom; exports.hotkeyMatches = hotkeyMatches; exports.hotkeyLabel = hotkeyLabel; exports.LOOK_TEMPLATES = LOOK_TEMPLATES; exports.LINE_BODIES = LINE_BODIES; exports.LINE_ACCESSORIES = LINE_ACCESSORIES; exports.ICONS = ICONS; exports.PROJECT_TINTS = PROJECT_TINTS; exports.PROJECT_ICON_NAMES = PROJECT_ICON_NAMES; exports.PROJECT_ICON_SHAPES = PROJECT_ICON_SHAPES;
 		exports.createRevisionFeed = createRevisionFeed;
