@@ -181,6 +181,8 @@ test('window summaries wait for late records, version corrections, preserve old 
   assert.equal(personal.source(old.ref).supersededBy, latest.ref)
   assert.equal(personal.search({ query: '窗口摘要' }).items.length, 1)
   assert.equal((await f.service.summarize()).updated, 0)
+  // Closed before the folder goes: Windows will not unlink a file a search index still holds.
+  personal.close()
 })
 
 test('important signals are opt-in and throttled, unavailable model delivery never blocks data ACK', async t => {

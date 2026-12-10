@@ -34,7 +34,8 @@ test('sources default paused, private config is bounded, and browser status neve
   const f = await fixture(t);await f.connectors.tick();assert.equal(f.calls.length,0)
   assert.equal(f.connectors.snapshot().items[0].enabled,false)
   const file = join(f.root,'config.json');writeFileSync(file,JSON.stringify({ sources:f.configs }),{mode:0o600});assert.equal(loadConnectorConfig(file,{allowLoopback:true}).length,1);const loaded=new Connectors(f.store,{...f.options,configs:loadConnectorConfig(file,{allowLoopback:true})});loaded.close()
-  chmodSync(file,0o644);assert.throws(()=>loadConnectorConfig(file,{allowLoopback:true}),/私有/)
+  // Windows chmods nothing: there the owner's ACLs, not permission bits, keep the file private.
+  if (process.platform !== 'win32') { chmodSync(file,0o644);assert.throws(()=>loadConnectorConfig(file,{allowLoopback:true}),/私有/) }
   assert.doesNotMatch(JSON.stringify(f.connectors.snapshot()),/fixture-private|token.json|deltatoken/)
   assert.throws(()=>new Connectors(f.store,{...f.options,configs:[{...f.configs[0],origin:'https://attacker.invalid'}]}),/服务地址/)
 })
@@ -94,6 +95,8 @@ test('Feishu advances bounded chat pagination, filters old messages, reuses Mira
   const source=personal.search({query:'ALPHA'}).items[0];assert.equal(source.trust,'external');assert.equal(source.source,'lark');assert.equal(source.externalId,'om_1')
   f.handler(()=>({code:0,data:{items:[message('om_1','BETA 修订')],has_more:false}}));f.advance(61000);await f.connectors.tick();assert.equal(personal.search({query:'ALPHA'}).items.length,0);assert.equal(personal.source(source.ref).text.includes('ALPHA'),true)
   f.handler(()=>({code:0,data:{items:[{...message('om_1',''),deleted:true}],has_more:false}}));f.advance(61000);await f.connectors.tick();assert.equal(personal.search({query:'BETA'}).items.length,0)
+  // Closed before the folder goes: Windows will not unlink a file a search index still holds.
+  personal.close()
 })
 
 test('restoring an unreadable credential file resumes with the same valid token, without losing the cursor', async t => {
@@ -128,7 +131,7 @@ test('a credential removed during a request prevents accepting its stale respons
   writeFileSync(f.credentialFile,JSON.stringify({accountId:'account-1',token:f.token}),{mode:0o600});await f.connectors.tick();assert.equal(f.connectors.records.size,1)
 })
 
-test('SIGKILL after durable cursor write but before ready status resumes that cursor, with no record duplication', async t => {
+test('SIGKILL after durable cursor write but before ready status resumes that cursor, with no record duplication', { skip: process.platform === 'win32' }, async t => {
   const f=await fixture(t);f.enable(f.connectors);f.connectors.close();f.handler(()=>({value:[mail('m1')],'@odata.deltaLink':f.origin+'/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=durable-before-ready'}))
   const {fork}=await import('node:child_process'),entry=join(f.root,'crash.mjs')
   writeFileSync(entry,`import {ProjectStore} from ${JSON.stringify(new URL('../lib/store.js',import.meta.url).href)};import {Connectors} from ${JSON.stringify(new URL('../lib/connectors.js',import.meta.url).href)};const store=new ProjectStore(process.argv[2],{warn(){}});store.load();const c=new Connectors(store,JSON.parse(process.argv[3]));const checkpoint=c.checkpoint.bind(c);c.checkpoint=(...args)=>{checkpoint(...args);process.kill(process.pid,'SIGKILL')};await c.tick();process.exit(2);`)

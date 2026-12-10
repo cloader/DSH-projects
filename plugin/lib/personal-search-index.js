@@ -3,6 +3,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { constants, mkdirSync, lstatSync, realpathSync, readFileSync, readSync, openSync, closeSync, writeFileSync, fsyncSync, chmodSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
+import { fsyncDirectory } from './private-files.js'
 
 const APPLICATION_ID = 0x4d495253, VERSION = 1
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex')
@@ -50,7 +51,7 @@ export class PersonalSearchIndex {
 
   syncDirectory() {
     const fd = openSync(this.directory, constants.O_RDONLY)
-    try { fsyncSync(fd) } finally { closeSync(fd) }
+    try { fsyncDirectory(fd) } finally { closeSync(fd) }
   }
 
   open() {

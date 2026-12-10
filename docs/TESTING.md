@@ -80,6 +80,20 @@ cd plugin && npm test          # 约 1 分钟，全过为准
 
 修完后在同一台 Mac 上重新克隆、重跑，全部通过。
 
+## 在 Windows 上发现并修掉的（2026-12-10）
+
+在 Windows 11（Node 22.23.1）上，插件根本启用不了：启动时报 `process.getuid is not a function`（#6）。原因三处，都只在 Windows 上出现：
+
+- Windows 没有 uid 和权限位，也没有 `process.getuid`。各处「须为当前用户私有文件/目录」的检查现在经 `lib/private-files.js`：macOS/Linux 上照旧比较 uid 和 `0o077`，Windows 上这两项没有对应物，由 ACL 负责，其余检查（是否普通文件、是否符号链接、是否规范路径、大小）不变。
+- Windows 不能对目录句柄、也不能对只读句柄做 `fsync`（`EPERM`）。刷新目录在 Windows 上跳过，刷新文件改用可写句柄打开。macOS/Linux 的做法不变。
+- Windows 没有 `flock`，也不能在文件打开时替换它。文件存储的锁在 Windows 上改成独占创建锁文件（`wx`），持有者退出后删掉；超过 60 秒的锁文件视为持有者已死。原文清理替换日志前先关掉日志文件。
+
+还没修的（这些功能在 Windows 上仍然不能用或没有验证）：
+
+- 原文保留清理（`source-retention`）在 Windows 上走到替换搜索缓存那一步仍会失败，报「原文清理尚未完成」。
+- 设备桥（`runtime/device-host.js`、`containers.js`、`device-worker.js`）照旧用 `process.getuid`：它需要真实 uid，本来也只在 Linux 上运行。
+- 测试在 Windows 上：605 项里 503 项通过。失败的 93 项大多与这次修改无关，是环境原因：测试结束时文件还被打开着（`EBUSY: unlink`，Windows 不删打开着的文件，28 项）；没有创建符号链接的权限（`EPERM: symlink`，25 项）；这台机器没装 Claude Code（8 项）；换行符是 CRLF、路径分隔符是反斜杠（worktrees、computers、mac-files 里的若干项）；另有几项是 Windows 上自毁进程报不出 `SIGKILL`。
+
 接着在这台 Mac 上起了一个临时实例，用真模型（DeepSeek V4.1 Flash）走了一遍：
 
 - 通过接口连写三个项目文件，都成功，锁文件和三个存储对象都在磁盘上。

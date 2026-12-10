@@ -6,6 +6,7 @@ import { AsyncLocalStorage } from 'node:async_hooks'
 import { createHash, randomUUID } from 'node:crypto'
 import { isAbsolute, join, resolve, sep, posix } from 'node:path'
 import { TextDecoder } from 'node:util'
+import { ownedByUser, privatePerms, syncDirectoryHandle } from './private-files.js'
 
 export const MAX_FILE_BYTES = 64 * 1024 * 1024
 export const FILE_CHUNK_BYTES = 512 * 1024
@@ -54,7 +55,7 @@ export class FileBlobs {
   async initialize() {
     await mkdir(this.root, { recursive: true, mode: 0o700 })
     const info = await lstat(this.root)
-    if (!info.isDirectory() || await realpath(this.root) !== this.root || info.uid !== process.getuid() || (info.mode & 0o077)) fail('文件存储不是受保护的规范目录')
+    if (!info.isDirectory() || await realpath(this.root) !== this.root || !ownedByUser(info) || !privatePerms(info)) fail('文件存储不是受保护的规范目录')
   }
   scope(projectId) {
     if (typeof projectId !== 'string' || !projectId || projectId.length > 160 || !projectId.isWellFormed()) fail('项目身份无效')
@@ -73,6 +74,8 @@ export class FileBlobs {
     if (this.sharedLock) return this.sharedLock(run)
     await this.initialize()
     if (process.platform === 'darwin') return this.openLock(run)
+    // Windows ships no flock command either, and open() there cannot lock: the lock is the lock file, made alone.
+    if (process.platform === 'win32') return this.createLock(run)
     const child = spawn('flock', ['-x', join(this.root, '.quota.lock'), '-c', 'echo locked; read'], { stdio: ['pipe', 'pipe', 'ignore'] })
     let timer, settled = false
     try {
@@ -101,6 +104,20 @@ export class FileBlobs {
     }
     try { return await run() } finally { await handle.close() }
   }
+  // A holder that died leaves its file behind, so one older than any hold can be is cleared.
+  async createLock(run) {
+    const path = join(this.root, '.quota.lock'), deadline = Date.now() + 15000
+    for (;;) {
+      let handle
+      try { handle = await open(path, 'wx') } catch (error) {
+        if (error?.code !== 'EEXIST') throw error
+        try { if ((await lstat(path)).mtimeMs < Date.now() - 60000) await unlink(path) } catch { /* gone meanwhile */ }
+        if (Date.now() > deadline) throw new Error('文件存储锁等待超时')
+        await new Promise(resolve => setTimeout(resolve, 50));continue
+      }
+      try { return await run() } finally { await handle.close();await unlink(path).catch(() => {}) }
+    }
+  }
   async listObjects(directory = this.root) {
     await this.initialize()
     const output = []
@@ -117,7 +134,7 @@ export class FileBlobs {
   }
   async usage() { return (await this.listObjects()).reduce((sum, object) => sum + object.size, 0) }
   async deleteObject(object) {
-    if (typeof object.key !== 'string' || !object.key.startsWith(this.root + '/')) fail('垃圾回收对象超出存储目录')
+    if (typeof object.key !== 'string' || !object.key.startsWith(this.root + sep)) fail('垃圾回收对象超出存储目录')
     const info = await lstat(object.key)
     if (!info.isFile() || info.isSymbolicLink()) fail('垃圾回收对象不是普通文件')
     await unlink(object.key)
@@ -128,7 +145,7 @@ export class FileBlobs {
     if (create) await mkdir(path, { mode: 0o700 }) .catch(error => { if (error.code !== 'EEXIST') throw error })
     let info
     try { info = await lstat(path) } catch (error) { if (error.code === 'ENOENT') fail('项目文件内容不存在');throw error }
-    if (!info.isDirectory() || info.uid !== process.getuid() || (info.mode & 0o077)) fail('项目文件目录不受保护')
+    if (!info.isDirectory() || !ownedByUser(info) || !privatePerms(info)) fail('项目文件目录不受保护')
     return path
   }
   async read(projectId, sha256) {
@@ -163,7 +180,7 @@ export class FileBlobs {
         try { await link(temp, dest) }
         catch (error) { if (error.code !== 'EEXIST') throw error;await this.read(projectId, sha256) }
         const dir = await open(parent, constants.O_RDONLY | constants.O_DIRECTORY)
-        try { await dir.sync() } finally { await dir.close() }
+        try { await syncDirectoryHandle(dir) } finally { await dir.close() }
         return sha256
       })
     } finally { await handle.close().catch(() => {});await unlink(temp).catch(() => {}) }

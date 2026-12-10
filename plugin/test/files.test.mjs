@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, mkdir, writeFile, symlink, readFile } from 'node:fs/promises'
+import { mkdtemp, rm, mkdir, writeFile, symlink, readFile, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { ProjectStore } from '../lib/store.js'
@@ -113,4 +113,11 @@ test('the file store lock lets one holder in at a time, also between two stores 
   assert.equal(order.join(), 'a in')
   release();await first;await second
   assert.equal(order.join(), 'a in,a out,b in')
+})
+
+test('a lock file left by a holder that died does not block the next one for good', async t => {
+  const root = await mkdtemp(join(tmpdir(), 'mira-lock-'));t.after(() => rm(root, { recursive: true, force: true }))
+  const blobs = new FileBlobs(join(root, 'blobs'));await blobs.initialize()
+  const old = new Date(Date.now() - 10 * 60 * 1000), left = join(root, 'blobs', '.quota.lock');await writeFile(left, '');await utimes(left, old, old)
+  assert.equal(await blobs.withLock(async () => 'through'), 'through')
 })
